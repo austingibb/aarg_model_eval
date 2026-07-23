@@ -31,24 +31,64 @@ function App() {
     return () => { clearInterval(timer); events.close(); };
   }, []);
   const active = runs.find(x => x.id === activeId) || runs[0];
+  const live = runs.find(x => ["running","paused","stopping"].includes(x.status));
+  const openRun = (id, historical = false) => {
+    setActiveId(id);
+    setPage(historical ? "runDetail" : "run");
+  };
 
   return <div className="app">
     <header>
       <button className="brand" onClick={() => setPage("home")}><span className="brandmark">A</span><span>AARG <b>QUALIFY</b></span></button>
       <nav>
         <button className={page === "home" ? "on" : ""} onClick={() => setPage("home")}>Overview</button>
-        <button className={page === "run" ? "on" : ""} onClick={() => setPage("run")}>Live run</button>
+        <button className={page === "run" ? "on" : ""} onClick={() => { setActiveId(live?.id || null); setPage("run"); }}>Live run</button>
+        <button className={["runs","runDetail"].includes(page) ? "on" : ""} onClick={() => setPage("runs")}>Runs</button>
       </nav>
       <div className="local"><i/> LOCAL ONLY</div>
     </header>
     <main>
-      {page === "home" && <Home runs={runs} catalog={catalog} onStart={() => setPage("new")} onOpen={id => { setActiveId(id); setPage("run"); }}/>}
+      {page === "home" && <Home runs={runs} catalog={catalog} onStart={() => setPage("new")} onOpen={id => openRun(id, true)}/>}
       {page === "new" && <NewRun catalog={catalog} onCancel={() => setPage("home")} onStarted={id => { setActiveId(id); setPage("run"); refresh(); }}/>}
-      {page === "run" && <RunView run={active} catalog={catalog} onItem={(item,result)=>setSelectedItem({item,result,runId:active?.id})} onControl={async action => { if(active) await api(`/api/runs/${active.id}/${action}`, { method: "POST" }); refresh(); }}/>}
+      {page === "runs" && <RunArchive runs={runs} onOpen={id => openRun(id, true)}/>}
+      {page === "run" && <RunView run={live || (activeId ? active : null)} catalog={catalog} onItem={(item,result)=>setSelectedItem({item,result,runId:(live || active)?.id})} onControl={async action => { const target=live || active; if(target) await api(`/api/runs/${target.id}/${action}`, { method: "POST" }); refresh(); }}/>}
+      {page === "runDetail" && <RunView run={active} historical catalog={catalog} onBack={() => setPage("runs")} onItem={(item,result)=>setSelectedItem({item,result,runId:active?.id})}/>}
     </main>
     {selectedItem && <ItemDrawer item={selectedItem.item} result={selectedItem.result} runId={selectedItem.runId} onClose={() => setSelectedItem(null)}/>}
   </div>;
 }
+
+function RunArchive({ runs, onOpen }) {
+  const pageSize = 10;
+  const [query,setQuery]=useState(""), [page,setPage]=useState(1);
+  const filtered=useMemo(()=>{
+    const q=query.trim().toLowerCase();
+    return q ? runs.filter(r=>[
+      r.id,r.config?.model,r.config?.profile,r.status,r.config?.baseUrl
+    ].some(x=>String(x||"").toLowerCase().includes(q))) : runs;
+  },[runs,query]);
+  const pages=Math.max(1,Math.ceil(filtered.length/pageSize));
+  const current=Math.min(page,pages);
+  const visible=filtered.slice((current-1)*pageSize,current*pageSize);
+  const changeQuery=value=>{setQuery(value);setPage(1)};
+  return <section className="archive">
+    <div className="archivehead"><div><span className="eyebrow">EVIDENCE ARCHIVE</span><h1>Runs</h1><p>Open any saved evaluation to inspect its dashboard, trials, responses, and Balatro results.</p></div><div className="archivecount"><strong>{filtered.length}</strong><span>{query?"matching":"saved"} runs</span></div></div>
+    <div className="archivebar"><label><span>⌕</span><input aria-label="Search runs" placeholder="Search model, run ID, profile, status, or endpoint…" value={query} onChange={e=>changeQuery(e.target.value)}/>{query&&<button onClick={()=>changeQuery("")}>×</button>}</label><span>PAGE {current} OF {pages}</span></div>
+    <div className="runlist archiveList">{visible.length ? visible.map(r=><button className="runrow" onClick={()=>onOpen(r.id)} key={r.id}>
+      <Status status={r.status}/><div className="runname"><b>{r.config.model||r.id}</b><span>{r.id}</span></div>
+      <div><small>PROGRESS</small><b>{r.completed} / {r.total||"?"}</b></div>
+      <div><small>STARTED</small><b>{formatDate(r.startedAt)}</b></div>
+      <div><small>PROFILE</small><b>{r.config.profile||"legacy"}</b></div><span className="arrow">→</span>
+    </button>):<div className="empty">No saved runs match “{query}”.</div>}</div>
+    <div className="pagination"><button disabled={current===1} onClick={()=>setPage(current-1)}>← Previous</button><div>{Array.from({length:pages},(_,i)=>i+1).filter(n=>pages<=7||n===1||n===pages||Math.abs(n-current)<=1).map((n,i,a)=><React.Fragment key={n}>{i>0&&n-a[i-1]>1&&<span>…</span>}<button className={n===current?"on":""} onClick={()=>setPage(n)}>{n}</button></React.Fragment>)}</div><button disabled={current===pages} onClick={()=>setPage(current+1)}>Next →</button></div>
+  </section>;
+}
+
+const formatDate=value=>{
+  if(!value) return "Unknown";
+  const d=new Date(value);
+  return Number.isNaN(d.valueOf()) ? value : d.toLocaleString([], {month:"short",day:"numeric",hour:"numeric",minute:"2-digit"});
+};
 
 function Home({ runs, catalog, onStart, onOpen }) {
   const latest = runs[0];
@@ -84,7 +124,7 @@ function NewRun({ catalog, onCancel, onStarted }) {
     baseUrl: "http://127.0.0.1:8083/v1", model: "local-model", modelPath: "",
     apiKeyEnv: "OPENROUTER_API_KEY", profile: "deployment", stage: 1, trialMode:"suite", trials: 1,
     temperature: .6, topP: .95, maxTokens: 4096, timeout: 180, scheduleSeed: 20260723,
-    sections: ["A","B","C","D","E","F","G","I","J"], balatro: true,
+    sections: ["A","B","C","D","F","G","I","J"], balatro: true,
     balatroConfig:{seeds:"A7K9M2Q,B4R8T6Y,C2N5P7X,D9H3V6L,E5S8W2K",attemptsPerSeed:2,parallel:1,deck:"RED",stake:"WHITE",strategy:"default",visible:true,fast:true,port:12346,gamePath:"C:\\Program Files (x86)\\Steam\\steamapps\\common\\Balatro"}
   });
   const set = (k, v) => setCfg(x => ({ ...x, [k]: v }));
@@ -111,8 +151,9 @@ function NewRun({ catalog, onCancel, onStarted }) {
     {step === 2 && <div className="panel">
       <PanelTitle n="02" title="Choose test groups" desc="Each trial starts independently unless the benchmark defines a multi-turn episode."/>
       <div className="selectgrid">{catalog.sections.map(s => {
-        const checked=cfg.sections.includes(s.id); return <button key={s.id} className={`selectcard ${checked?"selected":""}`} onClick={()=>set("sections",checked?cfg.sections.filter(x=>x!==s.id):[...cfg.sections,s.id])}>
+        const checked=cfg.sections.includes(s.id); return <button key={s.id} disabled={s.disabled} className={`selectcard ${checked?"selected":""} ${s.disabled?"disabled":""}`} onClick={()=>!s.disabled&&set("sections",checked?cfg.sections.filter(x=>x!==s.id):[...cfg.sections,s.id])}>
           <span className="check">{checked?"✓":""}</span><b>{s.id} · {s.name}</b><p>{s.description}</p><small>{s.id==="J"?"game evaluation":`${s.items} items`}</small>
+          {s.disabled&&<em>{s.disabledReason}</em>}
         </button>})}</div>
       <div className="inlinefields">
         <Field label="Trial schedule"><select value={cfg.trialMode} onChange={e=>set("trialMode",e.target.value)}><option value="suite">Suite-defined (standard)</option><option value="custom">Custom per item</option></select></Field>
@@ -157,16 +198,17 @@ function BalatroFields({value,onChange}) {
   </div>
 }
 
-function RunView({ run, catalog, onItem, onControl }) {
+function RunView({ run, catalog, onItem, onControl, historical=false, onBack }) {
   const [selectedGroup,setSelectedGroup]=useState(null);
   if (!run) return <div className="empty tall">No run selected. Start an evaluation or open one from the archive.</div>;
   const pct = run.total ? run.completed/run.total*100 : 0;
   const results = run.results || [];
   return <>
-    <div className="runhero"><div><span className="eyebrow">LIVE EVALUATION</span><h1>{run.config.model || run.id}</h1><p>{run.id}</p></div><div className="controls"><Status status={run.status}/><button disabled={["stopping","terminated"].includes(run.status)} onClick={()=>onControl("pause")}>Ⅱ Pause</button><button disabled={["stopping","terminated"].includes(run.status)} onClick={()=>onControl("resume")}>▶ Resume</button><button disabled={["stopping","terminated"].includes(run.status)} className="danger" onClick={()=>onControl("stop")}>{run.status==="stopping"?"Stopping…":"■ Stop"}</button></div></div>
-    {run.status==="stopping"&&<div className="terminationnotice"><i/>Clean stop requested. Force-quitting all evaluator processes after 10 seconds if needed…</div>}
+    {historical&&<button className="back archiveback" onClick={onBack}>← Back to runs</button>}
+    <div className="runhero"><div><span className="eyebrow">{historical?"SAVED EVALUATION":"LIVE EVALUATION"}</span><h1>{run.config.model || run.id}</h1><p>{run.id}</p></div><div className="controls"><Status status={run.status}/>{!historical&&<><button disabled={["stopping","terminated"].includes(run.status)} onClick={()=>onControl("pause")}>Ⅱ Pause</button><button disabled={["stopping","terminated"].includes(run.status)} onClick={()=>onControl("resume")}>▶ Resume</button><button disabled={["stopping","terminated"].includes(run.status)} className="danger" onClick={()=>onControl("stop")}>{run.status==="stopping"?"Stopping…":"■ Stop"}</button></>}</div></div>
+    {!historical&&run.status==="stopping"&&<div className="terminationnotice"><i/>Clean stop requested. Force-quitting all evaluator processes after 10 seconds if needed…</div>}
     {run.status==="terminated"&&<div className="terminationnotice confirmed"><i/>TERMINATED — evaluator processes have exited and can no longer prompt the model.</div>}
-    <div className="progresspanel"><div className="progresshead"><div><small>OVERALL PROGRESS</small><strong>{run.completed}<span> / {run.total || "?"}</span></strong></div><b>{fmt(pct)}%</b></div><div className="bar"><i style={{width:`${pct}%`}}/></div><div className="current"><span className="pulse"/><b>Next:</b> {run.current ? `${run.current.item_id} · trial ${run.current.trial}` : "Awaiting work or complete"}</div></div>
+    <div className="progresspanel"><div className="progresshead"><div><small>{historical?"RECORDED PROGRESS":"OVERALL PROGRESS"}</small><strong>{run.completed}<span> / {run.total || "?"}</span></strong></div><b>{fmt(pct)}%</b></div><div className="bar"><i style={{width:`${pct}%`}}/></div><div className="current">{!historical&&<span className="pulse"/>}<b>{historical?"Final state:":"Next:"}</b> {historical ? run.status.toUpperCase() : (run.current ? `${run.current.item_id} · trial ${run.current.trial}` : "Awaiting work or complete")}</div></div>
     {run.config.balatro && <BalatroLive data={run.balatro}/>}
     <div className="dashboardgrid">
       <section className="panel compact"><PanelTitle n="A–I" title="Group progress" desc="Automated scores are provisional until reviewer audit."/>

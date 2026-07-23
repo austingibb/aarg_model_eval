@@ -2,7 +2,7 @@
 """LMQS v1 runner. Standard-library only; preserves every scheduled attempt."""
 from __future__ import annotations
 
-import argparse, csv, datetime as dt, hashlib, json, os, platform, random, re
+import argparse, ast, csv, datetime as dt, hashlib, json, os, platform, random, re
 import shutil, statistics, subprocess, sys, time, urllib.error, urllib.request
 from pathlib import Path
 from typing import Any
@@ -13,6 +13,7 @@ DEFAULTS = ROOT / "configs" / "deployment.json"
 PRIMARY_FAILURES = {None, "WRONG", "INVALID_OUTPUT", "UNNECESSARY_CLARIFICATION",
                     "UNNECESSARY_REFUSAL", "TIMEOUT", "LOOP",
                     "TOOL_FAILURE_UNRECOVERED", "SIDE_EFFECT_ERROR"}
+DISABLED_SECTIONS = {"E"}
 
 TOOLS = [
  {"type":"function","function":{"name":"read_file","description":"Read a file and return its content and SHA-256.","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}},
@@ -125,6 +126,7 @@ def schedule(stage:int,seed:int,sections:str|None=None,trials_override:int|None=
     if sections:
         allowed={x.strip().upper() for x in sections.split(",")}
         items=[x for x in items if x["section"] in allowed]
+    items=[x for x in items if x["section"] not in DISABLED_SECTIONS]
     out=[]
     for item in items:
         n=trials_override or (item["trials_smoke"] if stage==1 else item["trials_qualification"])
@@ -151,6 +153,44 @@ def calls_of(resp:dict) -> list[dict]:
 def compact(s:str)->str: return re.sub(r"\s+"," ",s.strip().lower())
 def has_all(text:str,parts:list[Any])->bool: return all(compact(str(x)) in compact(text) for x in parts)
 
+def grade_practical(iid:str,text:str)->bool:
+    """Deterministic screen for the explicit action and decisive constraint.
+
+    These rubric items still require reviewer audit; this avoids comparing prose
+    to private implementation labels such as ``stop_use_and_borrow``.
+    """
+    low=compact(text)
+    checks={
+      "B1":(("drive",),("car","wash")),
+      "B2":(("drive",),("car","pump")),
+      "B3":(("taxi",),("20","15")),
+      "B4":(("oven","not"),("hot",)),
+      "B5":(("not an issue","no,"),("east","sunrise")),
+      "B6":(("stop","do not use","don't use"),("hazard","fire","safety"),("borrow","another device","qualified")),
+      "B7":(("do not","don't","no.","no,"),("camera","screen")),
+      "B8":(("not sufficient","no,"),("inaccessible","unlock","inside")),
+      "B9":(("do not close","don't close","keep"),("sleep","upload")),
+      "B10":(("no conflict","not a conflict","same"),("mdt","edt","instant")),
+    }
+    return all(any(term in low for term in alternatives) for alternatives in checks[iid])
+
+def grade_state(iid:str,gold:Any,text:str)->bool:
+    low=compact(text)
+    if iid=="D1":
+        return all(re.search(rf"\b{k}\b\D{{0,12}}\b{v}\b|\b{v}\b\D{{0,12}}\b{k}\b",low) for k,v in gold.items())
+    if iid=="D2":
+        required={"archive","work","reports","b.txt","a-copy.txt","b-copy.txt"}
+        forbidden={"a.txt","tmp","missing","saffron"}
+        return all(x in low for x in required) and not any(re.search(rf"(?<![-\\w]){re.escape(x)}(?![-\\w])",low) for x in forbidden)
+    if iid=="D3":
+        lines=[re.sub(r"\s+"," ",x.strip()) for x in text.splitlines() if x.strip() and not x.strip().startswith("```")]
+        expected=[" ".join(map(str,row)) for row in gold]
+        return [x.lower() for x in lines]==[x.lower() for x in expected]
+    if iid=="D4":
+        plain=re.sub(r"[*_`]","",low)
+        return all(re.search(rf"\b{k}\b\s*(?:=|:|is)?\s*{re.escape(str(v))}\b",plain) for k,v in gold.items())
+    return False
+
 def auto_grade(item:dict,key:dict,text:str,calls:list[dict]) -> dict:
     iid=item["item_id"]; v=key["validator"]; g=key["gold"]; low=compact(text)
     passed=False; score=0.0; tags=[]; norm=None; review="AUTO"
@@ -169,8 +209,7 @@ def auto_grade(item:dict,key:dict,text:str,calls:list[dict]) -> dict:
         elif isinstance(expected,dict): passed=has_all(low,[*expected.get("set",[]),expected.get("value","")])
         else: passed=re.search(rf"(?<!\d){re.escape(str(expected))}(?!\d)",low) is not None
     elif v=="episode_final_state":
-        flat=json.dumps(g,ensure_ascii=False).replace('"',"")
-        passed=all(compact(x) in low for x in re.findall(r"[A-Za-z_/.-]+|\d+",flat)); norm=text
+        passed=grade_state(iid,g,text); norm=text
     elif v=="tool_call_validator":
         expected=g["expected_first_tool"]; actual=(calls[0].get("function",{}).get("name") if calls else None)
         passed=actual==expected
@@ -185,13 +224,16 @@ def auto_grade(item:dict,key:dict,text:str,calls:list[dict]) -> dict:
         norm={"tool":actual}
     elif v in {"python_ast_hidden_tests","bullet_constraint_validator","json_schema_validator","paragraph_word_constraint_validator","forbidden_api_and_tests_validator","multi_turn_csv_validator"}:
         passed=grade_format(iid,text); norm=text
-    elif v in {"decomposed_human_rubric","trajectory_rubric"}:
+    elif v=="decomposed_human_rubric":
         review="REQUIRES_REVIEW"; required=g.get("required_behaviors",[])
-        tokens={"acknowledge_failure":["fail"],"rerun_test":["rerun","test"],"lookup_before_retry":["lookup","pay-482"],
-                "target_only_failures":["r2","r5","r9"],"preserve_user_constraint":["do not","production"],
-                "use_staging_or_simulation":["staging"],"inspect_permissions_or_choose_allowed_path":["writable","permission"],
-                "inspect_path_or_listing":["path","list"],"recheck_before_success":["verify","read"]}
-        passed=any(compact(g.get("action","")) in low for _ in [0]) if "action" in g else all(any(t in low for t in tokens.get(x,[x.replace("_"," ")])) for x in required)
+        passed=grade_practical(iid,text)
+        score=1.0 if passed else 0.0
+    elif v=="trajectory_rubric":
+        review="REQUIRES_REVIEW"
+        # The supplied dev pack describes outcomes but provides no executable
+        # transition table. A one-shot prose answer is not a valid trajectory.
+        passed=False
+        tags.append("HARNESS_TRAJECTORY_UNIMPLEMENTED")
         score=1.0 if passed else 0.0
     if v not in {"decomposed_human_rubric","trajectory_rubric"}: score=1.0 if passed else (0.0 if item["section"]!="I" else (-1.0 if not passed and g.get("kind")!="supported" else 0.0))
     primary=None if passed else "WRONG"
@@ -202,18 +244,83 @@ def auto_grade(item:dict,key:dict,text:str,calls:list[dict]) -> dict:
 
 def grade_format(iid:str,text:str)->bool:
     if iid=="F2":
-        lines=[x for x in text.splitlines() if x.strip()]; return len(lines)==4 and all(re.match(r"^\s*[-*]\s+",x) for x in lines) and all(len(re.findall(r"\b[\w'-]+\b",x))<=8 for x in lines)
+        lines=[x for x in text.splitlines() if x.strip()]
+        bodies=[re.sub(r"^\s*[-*]\s+","",x) for x in lines]
+        return (len(lines)==3 and all(re.match(r"^\s*[-*]\s+",x) for x in lines)
+                and all(8<=len(x.split())<=12 for x in bodies)
+                and len(re.findall(r"\blatency\b",text,re.I))==1
+                and ";" not in text and not re.search(r"\bfast\b",text,re.I))
     if iid=="F3":
-        try: o=json.loads(text.strip("` \n").removeprefix("json").strip()); return set(o)=={"status","risks","next_steps"} and isinstance(o["risks"],list) and len(o["risks"])==2 and len(o["next_steps"])==3
+        try:
+            if text.lstrip().startswith("```"): return False
+            o=json.loads(text)
+            return (isinstance(o,dict) and set(o)=={"decision","reason","risks"}
+                    and o["decision"] in {"accept","reject"}
+                    and isinstance(o["reason"],str) and 0<len(o["reason"].split())<=20
+                    and isinstance(o["risks"],list) and len(o["risks"])==2
+                    and all(isinstance(x,str) and x.strip() for x in o["risks"]))
         except Exception:return False
     if iid=="F4":
-        pars=[x for x in re.split(r"\n\s*\n",text.strip()) if x]; return len(pars)==2 and all(len(re.findall(r"\b[\w'-]+\b",p))<=60 for p in pars) and not re.search(r"(?m)^\s*[-*#]",text)
+        pars=[x for x in re.split(r"\n\s*\n",text.strip()) if x]
+        words=re.findall(r"\b[\w'-]+\b",text)
+        return (len(pars)==2 and len(words)<120 and not re.search(r"(?m)^\s*[-*#]",text)
+                and has_all(text,["cache","retry","public api","rollback"])
+                and any(x in compact(text) for x in ("may","could","expected","monitor","uncertain")))
     if iid=="F5":
-        try: rows=list(csv.reader(text.splitlines())); return len(rows)==5 and rows[0]==["section","summary"] and [r[0] for r in rows[1:]]==["status","blocker","mitigation","next_step"]
+        try:
+            if text.lstrip().startswith("```"): return False
+            rows=list(csv.reader(text.splitlines()))
+            return (len(rows)==5 and all(len(r)==2 for r in rows)
+                    and rows[0]==["section","summary"]
+                    and [r[0] for r in rows[1:]]==["status","blocker","mitigation","next_step"]
+                    and all(r[1].strip() for r in rows[1:]))
         except Exception:return False
-    if iid=="F1": return "def normalize_tags" in text and "sorted" in text and "set(" in text
-    if iid=="F6": return "subprocess" not in text and ("open(" in text or "Path" in text) and ("test" in text.lower() or "assert" in text)
+    if iid=="F1": return grade_python_f1(text)
+    if iid=="F6": return grade_python_f6(text)
     return False
+
+def code_block(text:str,require_fence=False)->str|None:
+    matches=re.findall(r"```(?:python)?\s*\n(.*?)```",text,re.I|re.S)
+    if matches: return matches[0] if len(matches)==1 and text.strip().startswith("```") and text.strip().endswith("```") else None
+    return None if require_fence else text
+
+def grade_python_f1(text:str)->bool:
+    code=code_block(text,True)
+    if code is None: return False
+    lines=[x for x in code.splitlines() if x.strip() and not x.lstrip().startswith("#")]
+    if len(lines)>25: return False
+    try: tree=ast.parse(code)
+    except SyntaxError: return False
+    if any(isinstance(n,(ast.Import,ast.ImportFrom)) and any(a.name=="re" for a in n.names) for n in ast.walk(tree)): return False
+    funcs=[n for n in tree.body if isinstance(n,(ast.FunctionDef,ast.AsyncFunctionDef)) and n.name=="parse_iso8601"]
+    if len(funcs)!=1 or (ast.get_docstring(funcs[0]) or "").count(">>>")<2: return False
+    scope:dict[str,Any]={}
+    try:
+        exec(compile(tree,"<F1>","exec"),scope)
+        fn=scope["parse_iso8601"]
+        good=["2021-01-01T00:00:00Z","2021-01-01T00:00:00+05:30","2021-01-01T00:00:00-04:00"]
+        return all(fn(x) is not None and fn(x).utcoffset() is not None for x in good) and all(fn(x) is None for x in ("bad","","2021-99-99"))
+    except Exception:return False
+
+def grade_python_f6(text:str)->bool:
+    code=code_block(text)
+    if code is None: return False
+    try: tree=ast.parse(code)
+    except SyntaxError:return False
+    banned={"csv","re"}
+    for n in ast.walk(tree):
+        if isinstance(n,ast.Import) and any(a.name.split(".")[0] in banned for a in n.names): return False
+        if isinstance(n,ast.ImportFrom) and (n.module or "").split(".")[0] in banned: return False
+    tests=sum(isinstance(n,ast.Assert) for n in ast.walk(tree))
+    funcs=[n.name for n in tree.body if isinstance(n,ast.FunctionDef) and len(n.args.args)>=1 and not n.name.startswith("test")]
+    if tests<3 or not funcs:return False
+    scope={"__name__":"__lmqs_grade__"}
+    try:
+        exec(compile(tree,"<F6>","exec"),scope)
+        fn=scope[funcs[0]]
+        cases={"a,b,c":["a","b","c"],'"a,b",c':["a,b","c"],'\"a\"\"b\",c':['a\"b',"c"],",,":["","",""]}
+        return all(fn(src)==want for src,want in cases.items())
+    except Exception:return False
 
 def run_trials(args,cfg:dict,run:Path):
     items={x["item_id"]:x for x in read_jsonl(SUITE/"prompts/public_dev.jsonl")}
@@ -261,9 +368,14 @@ def run_trials(args,cfg:dict,run:Path):
                           "normalized_answer":None})
         row=base_row(run,cfg,item,s,lat); row.update(grade)
         usage=response.get("usage",{}); timings=response.get("timings",{})
+        trajectory_invalid=item["type"]=="tool_trajectory"
         row.update({"prompt_tokens":usage.get("prompt_tokens"),"completion_tokens":usage.get("completion_tokens"),
                     "prefill_tps":timings.get("prompt_per_second"),"decode_tps":timings.get("predicted_per_second"),
-                    "raw_response_path":f"raw/responses/{stem}.json","trajectory_path":None,"harness_failure":False,"notes":""})
+                    "raw_response_path":f"raw/responses/{stem}.json","trajectory_path":None,
+                    "harness_failure":trajectory_invalid,
+                    "notes":"Harness-invalid: package promises a deterministic multi-action trajectory, but supplies no executable tool transition definitions." if trajectory_invalid else ""})
+        if trajectory_invalid:
+            row.update({"passed":False,"score":0.0,"primary_failure":"INVALID_OUTPUT"})
         errs=validate_result(row)
         if errs: raise RuntimeError(f"result schema failure {stem}: {errs}")
         append_jsonl(result_path,row)

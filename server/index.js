@@ -12,6 +12,7 @@ const RUNS = path.join(ROOT, "runs");
 const BALATRO_RUNS = path.join(ROOT, "balatro_setup_evidence", "runs");
 const processes = new Map();
 const clients = new Set();
+const DISABLED_SECTIONS = new Set(["E"]);
 
 function loadEnv(refresh = false) {
   const file = path.join(ROOT, ".env");
@@ -83,8 +84,12 @@ function findFiles(root, name, out = []) {
   }
   return out;
 }
+function resultFile(dir) {
+  const rescored = path.join(dir, "results", "rescored_results.jsonl");
+  return fs.existsSync(rescored) ? rescored : path.join(dir, "results", "results.jsonl");
+}
 function runState(id) {
-  const dir = safeRun(id), results = readJSONL(path.join(dir, "results", "results.jsonl"));
+  const dir = safeRun(id), results = readJSONL(resultFile(dir));
   const schedule = fs.existsSync(path.join(dir, "schedule.json")) ? readJSON(path.join(dir, "schedule.json")) : [];
   const config = fs.existsSync(path.join(dir, "ui-config.json")) ? readJSON(path.join(dir, "ui-config.json")) : {};
   const proc = processes.get(id);
@@ -272,7 +277,7 @@ const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, "http://127.0.0.1");
   try {
     if (req.method === "GET" && url.pathname === "/api/catalog") return json(res, 200, {
-      sections: Object.entries(sectionNames).map(([id, name]) => ({ id, name, description: sectionDescriptions[id], items: id === "J" ? 1 : prompts.filter(x => x.section === id).length })),
+      sections: Object.entries(sectionNames).map(([id, name]) => ({ id, name, description: sectionDescriptions[id], items: id === "J" ? 1 : prompts.filter(x => x.section === id).length, disabled: DISABLED_SECTIONS.has(id), disabledReason: id === "E" ? "Temporarily disabled: deterministic trajectory tools are not implemented." : null })),
       items: prompts.map(x => ({ ...x, key: keys.get(x.item_id) }))
     });
     if (req.method === "GET" && url.pathname === "/api/provider/status") {
@@ -283,13 +288,15 @@ const server = http.createServer(async (req, res) => {
     if (req.method === "POST" && url.pathname === "/api/runs") {
       const config = await body(req);
       if (!config.baseUrl || !config.model || !config.sections?.length) return json(res, 400, { error: "Endpoint, model, and at least one group (including J) are required." });
+      config.sections = config.sections.filter(x => !DISABLED_SECTIONS.has(x));
+      if (!config.sections.length) return json(res, 400, { error: "All selected groups are currently disabled." });
       config.balatro = config.sections.includes("J");
       return json(res, 201, await startLmqs(config));
     }
     const trialMatch = url.pathname.match(/^\/api\/runs\/([^/]+)\/trials\/([A-Z]\d+[a-z]?)\/(\d+)$/);
     if (trialMatch && req.method === "GET") {
       const dir = safeRun(trialMatch[1]);
-      const result = readJSONL(path.join(dir, "results", "results.jsonl")).find(r => r.item_id === trialMatch[2] && r.trial === Number(trialMatch[3]));
+      const result = readJSONL(resultFile(dir)).find(r => r.item_id === trialMatch[2] && r.trial === Number(trialMatch[3]));
       if (!result) return json(res, 404, { error: "Trial result not found" });
       const responseFile = result.raw_response_path ? safeEvidencePath(dir, result.raw_response_path) : null;
       const requestFile = responseFile ? responseFile.replace(`${path.sep}responses${path.sep}`, `${path.sep}requests${path.sep}`) : null;

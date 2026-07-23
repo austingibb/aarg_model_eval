@@ -21,11 +21,23 @@ def main() -> None:
     changes=[]
     for old in original:
         row=dict(old)
-        response=lmqs.read_jsonl(run/old["raw_response_path"]) if old["raw_response_path"].endswith(".jsonl") else None
+        response_path=old.get("raw_response_path")
+        if not response_path:
+            rescored.append(row)
+            continue
+        response=lmqs.read_jsonl(run/response_path) if response_path.endswith(".jsonl") else None
         if response is None:
-            response=json.loads((run/old["raw_response_path"]).read_text(encoding="utf-8"))
+            response=json.loads((run/response_path).read_text(encoding="utf-8"))
         item=prompts[old["item_id"]]
-        grade=lmqs.auto_grade(item,keys[old["item_id"]],lmqs.text_of(response),lmqs.calls_of(response))
+        text=lmqs.text_of(response); calls=lmqs.calls_of(response)
+        grade=lmqs.auto_grade(item,keys[old["item_id"]],text,calls)
+        finish=(response.get("choices") or [{}])[0].get("finish_reason")
+        if not text and not calls:
+            grade.update({
+              "passed":False,"score":0.0,"primary_failure":"INVALID_OUTPUT",
+              "tags":sorted(set(grade["tags"]+(["TRUNCATED"] if finish=="length" else []))),
+              "normalized_answer":None
+            })
         row.update(grade)
         if item["type"]=="tool_trajectory":
             row.update({

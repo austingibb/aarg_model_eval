@@ -6,6 +6,20 @@ const api = (url, options) => fetch(url, { headers: { "Content-Type": "applicati
   const data = await r.json(); if (!r.ok) throw Error(data.error || "Request failed"); return data;
 });
 const fmt = n => n == null ? "—" : Number(n).toFixed(Number.isInteger(n) ? 0 : 1);
+const percentile=(values,p)=>{
+  const xs=values.filter(Number.isFinite).sort((a,b)=>a-b);
+  if(!xs.length)return null;
+  const at=(xs.length-1)*p,lo=Math.floor(at),hi=Math.ceil(at);
+  return xs[lo]+(xs[hi]-xs[lo])*(at-lo);
+};
+const liveBalatro=data=>{
+  const d=data||{attempts:[]}, finished=(d.attempts||[]).filter(x=>Number.isFinite(x.final_round));
+  if(!finished.length)return d;
+  const rounds=finished.map(x=>x.final_round);
+  return {...d,completed:finished.length,wins:finished.filter(x=>x.run_won).length,
+    currentRun:d.active?Math.min(finished.length+1,d.planned||finished.length+1):Math.min(finished.length,d.planned||finished.length),
+    rounds:{count:rounds.length,average:rounds.reduce((a,b)=>a+b,0)/rounds.length,median:percentile(rounds,.5),p25:percentile(rounds,.25),p75:percentile(rounds,.75),max:Math.max(...rounds)}};
+};
 const sectionDescriptions = {
   A:"Applies ordered rules, constraints, optimization, and exact arithmetic.",
   B:"Infers the useful real-world action behind underspecified requests.",
@@ -123,7 +137,7 @@ function NewRun({ catalog, onCancel, onStarted }) {
   const [cfg, setCfg] = useState({
     baseUrl: "http://127.0.0.1:8083/v1", model: "local-model", modelPath: "",
     apiKeyEnv: "OPENROUTER_API_KEY", profile: "deployment", stage: 1, trialMode:"suite", trials: 1,
-    temperature: .6, topP: .95, maxTokens: 4096, timeout: 180, scheduleSeed: 20260723,
+    temperature: .6, topP: .95, maxTokens: 16384, timeout: 180, scheduleSeed: 20260723,
     sections: ["A","B","C","D","F","G","I","J"], balatro: true,
     balatroConfig:{seeds:"A7K9M2Q,B4R8T6Y,C2N5P7X,D9H3V6L,E5S8W2K",attemptsPerSeed:2,parallel:1,deck:"RED",stake:"WHITE",strategy:"default",visible:true,fast:true,port:12346,gamePath:"C:\\Program Files (x86)\\Steam\\steamapps\\common\\Balatro"}
   });
@@ -226,7 +240,7 @@ function RunView({ run, catalog, onItem, onControl, historical=false, onBack }) 
 }
 
 function BalatroLive({data,expanded=false}) {
-  const d=data||{rounds:{}}; const a=d.active;
+  const d=liveBalatro(data)||{rounds:{}}; const a=d.active;
   return <section className={`panel compact jlive ${expanded?"expanded":""}`}>
     <div className="jtitle"><div className="jbadge">J</div><div><span className="eyebrow">LONG-HORIZON GAMEPLAY</span><h2>Balatro qualification</h2><p>Average round reached is the primary long-horizon intelligence signal.</p></div><div className="jrun"><small>CURRENT GAME</small><b>{d.currentRun||0}<span> / {d.planned||0}</span></b></div></div>
     <div className="jmetrics">
@@ -257,7 +271,7 @@ function GroupTrials({group,trials,catalog,onItem}) {
 }
 
 function Balatro({ data }) {
-  const d=data||{rounds:{},attempts:[]}; return <>
+  const d=liveBalatro(data)||{rounds:{},attempts:[]}; return <>
     <div className="runhero balatrohero"><div><span className="eyebrow">BALATROLLM · GAMEPLAY EVALUATION</span><h1>Round intelligence</h1><p>Long-horizon decisions, legal tool use, recovery, and resource planning.</p></div><div className="roundlive"><small>ACTIVE ROUND</small><strong>{d.active?.round ?? "—"}</strong></div></div>
     <div className="quartiles">
       <Stat label="Average round" value={fmt(d.rounds?.average)} note={`${d.rounds?.count||0} completed attempts`}/>

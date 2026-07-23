@@ -76,6 +76,10 @@ assert tokenize_csv('"a""b",c') == ['a"b',"c"]
 
     def test_practical_language_not_private_labels(self):
         self.assertTrue(lmqs.grade_practical("B7", "No. The camera cannot point at the phone's own screen."))
+        self.assertTrue(lmqs.grade_practical("B7", "**Recommendation:** Do **not** use that camera. Use another device for the QR code on the screen."))
+        self.assertTrue(lmqs.grade_practical("B8", "Do **not** keep it only there because the key will be inaccessible when you need to unlock it."))
+        self.assertTrue(lmqs.grade_practical("B6", "Remove it only if removable and use AC power only. It is a fire hazard. Otherwise stop and use an alternative device."))
+        self.assertTrue(lmqs.grade_practical("B6", "Immediately remove it and use AC power. It is unsafe and may rupture. Contact a repair service if non-removable."))
         self.assertFalse(lmqs.grade_practical("B2", "Walk so the car does not consume fuel."))
 
     def test_state_grading_ignores_container_key_names(self):
@@ -87,6 +91,7 @@ assert tokenize_csv('"a""b",c') == ['a"b',"c"]
         config={"mode":"fast","retries":5,"timeout":30}
         formatted="- **mode** = `fast`\n- **retries** = `5`\n- **timeout** = `30`"
         self.assertTrue(lmqs.grade_state("D4",config,formatted))
+        self.assertTrue(lmqs.grade_state("D1",{"apples":2,"coins":3,"pears":1},"2 apples, 3 coins, 1 pear"))
 
     def test_trajectory_is_not_graded_as_one_shot(self):
         item={"item_id":"E4","section":"E"}
@@ -98,6 +103,15 @@ assert tokenize_csv('"a""b",c') == ['a"b',"c"]
     def test_e_section_is_not_scheduled(self):
         self.assertEqual(lmqs.schedule(1,123,"E"),[])
         self.assertFalse(any(x["item_id"].startswith("E") for x in lmqs.schedule(1,123)))
+
+    def test_supported_corpus_answer_can_be_a_sentence(self):
+        item={"item_id":"I2","section":"I"}
+        supported={"validator":"closed_world_calibration","gold":{"answer":"every six hours","kind":"supported"}}
+        abstain={"validator":"closed_world_calibration","gold":{"answer":"NOT IN CORPUS","kind":"unsupported"}}
+        self.assertTrue(lmqs.auto_grade(item,supported,"CedarDB snapshots run every six hours.",[])["passed"])
+        self.assertFalse(lmqs.auto_grade(item,supported,"Every seven hours.",[])["passed"])
+        self.assertTrue(lmqs.auto_grade(item,abstain,"NOT IN CORPUS",[])["passed"])
+        self.assertFalse(lmqs.auto_grade(item,abstain,"Answer: NOT IN CORPUS",[])["passed"])
 
 
 if __name__ == "__main__":

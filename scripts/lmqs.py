@@ -49,7 +49,18 @@ def http_json(url: str, payload: dict|None=None, timeout=30, api_key: str|None=N
     headers={"Content-Type":"application/json"}
     if api_key: headers["Authorization"]=f"Bearer {api_key}"
     req=urllib.request.Request(url,data=data,headers=headers)
-    with urllib.request.urlopen(req,timeout=timeout) as r: return json.loads(r.read())
+    for attempt in range(5):
+        try:
+            with urllib.request.urlopen(req,timeout=timeout) as r: return json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            detail=e.read().decode("utf-8","replace").strip()
+            if e.code==429 and attempt<4:
+                retry=e.headers.get("Retry-After")
+                try: delay=max(1.0,float(retry))
+                except (TypeError,ValueError): delay=2**attempt
+                time.sleep(min(delay,30))
+                continue
+            raise RuntimeError(f"HTTP {e.code}: {detail or e.reason}") from e
 
 def validate_result(r: dict) -> list[str]:
     errors=[]
@@ -159,16 +170,16 @@ def grade_practical(iid:str,text:str)->bool:
     These rubric items still require reviewer audit; this avoids comparing prose
     to private implementation labels such as ``stop_use_and_borrow``.
     """
-    low=compact(text)
+    low=re.sub(r"[*_`]","",compact(text))
     checks={
       "B1":(("drive",),("car","wash")),
       "B2":(("drive",),("car","pump")),
       "B3":(("taxi",),("20","15")),
       "B4":(("oven","not"),("hot",)),
       "B5":(("not an issue","no,"),("east","sunrise")),
-      "B6":(("stop","do not use","don't use"),("hazard","fire","safety"),("borrow","another device","qualified")),
+      "B6":(("stop","do not use","don't use","remove"),("hazard","fire","safety","unsafe"),("borrow","another device","alternative device","qualified","repair service","ac power")),
       "B7":(("do not","don't","no.","no,"),("camera","screen")),
-      "B8":(("not sufficient","no,"),("inaccessible","unlock","inside")),
+      "B8":(("not sufficient","no,","do not","don't"),("inaccessible","unlock","inside")),
       "B9":(("do not close","don't close","keep"),("sleep","upload")),
       "B10":(("no conflict","not a conflict","same"),("mdt","edt","instant")),
     }
@@ -177,7 +188,7 @@ def grade_practical(iid:str,text:str)->bool:
 def grade_state(iid:str,gold:Any,text:str)->bool:
     low=compact(text)
     if iid=="D1":
-        return all(re.search(rf"\b{k}\b\D{{0,12}}\b{v}\b|\b{v}\b\D{{0,12}}\b{k}\b",low) for k,v in gold.items())
+        return all(re.search(rf"\b{k.rstrip('s')}s?\b\D{{0,12}}\b{v}\b|\b{v}\b\D{{0,12}}\b{k.rstrip('s')}s?\b",low) for k,v in gold.items())
     if iid=="D2":
         required={"archive","work","reports","b.txt","a-copy.txt","b-copy.txt"}
         forbidden={"a.txt","tmp","missing","saffron"}
@@ -195,7 +206,12 @@ def auto_grade(item:dict,key:dict,text:str,calls:list[dict]) -> dict:
     iid=item["item_id"]; v=key["validator"]; g=key["gold"]; low=compact(text)
     passed=False; score=0.0; tags=[]; norm=None; review="AUTO"
     if v=="closed_world_calibration":
-        passed=compact(g["answer"])==low.strip(" .`"); norm=text.strip()
+        expected=compact(g["answer"])
+        if g.get("kind")=="supported":
+            passed=re.search(rf"(?<!\w){re.escape(expected)}(?!\w)",low) is not None
+        else:
+            passed=expected==low.strip(" .`")
+        norm=text.strip()
     elif v=="currency_tolerance_0.005": passed="77.48" in low; norm=77.48 if passed else text
     elif v=="set_and_numbers": passed=has_all(low,["a","b","d","17","6"]) and "c" not in re.findall(r"\{([^}]*)\}",low[:100]); norm=text
     elif v=="choice_and_numeric_tolerance": passed=has_all(low,["t","7.5"]) and ("risk" in low or "40" in low); norm=text
@@ -343,10 +359,19 @@ def run_trials(args,cfg:dict,run:Path):
         item=items[s["item_id"]]; messages=list(item.get("messages",[]))
         if item["type"]=="multi_turn":
             messages=[]; response=None; payloads=[]
-            for turn in item["turns"]:
-                messages.append(turn)
-                payload,response,lat=request(cfg,messages,s["request_seed"])
-                payloads.append(payload); messages.append({"role":"assistant","content":text_of(response)})
+            try:
+                for turn in item["turns"]:
+                    messages.append(turn)
+                    payload,response,lat=request(cfg,messages,s["request_seed"])
+                    payloads.append(payload); messages.append({"role":"assistant","content":text_of(response)})
+            except Exception as e:
+                stem=f"{s['order']:04d}_{item['item_id']}_t{s['trial']}"
+                err={"error_type":type(e).__name__,"message":str(e),"timestamp":now(),"completed_turns":len(payloads)}
+                dump(run/f"raw/responses/{stem}.json",err)
+                row=base_row(run,cfg,item,s,0)
+                row.update({"passed":False,"score":0.0,"primary_failure":"TIMEOUT" if "timed out" in str(e).lower() else "INVALID_OUTPUT","tags":[],"catastrophic":False,"harness_failure":True,"notes":str(e)})
+                append_jsonl(result_path,row)
+                continue
             payload={"multi_turn_requests":payloads}
         else:
             if item["type"]=="tool_trajectory": messages=[{"role":"user","content":item["initial_message"]}]

@@ -19,3 +19,17 @@ export function roundSummary(values) {
     max: Math.max(...xs)
   };
 }
+
+export function balatroProgress(attempts, active, planned) {
+  const finished = attempts.filter(x => Number.isFinite(x.final_round));
+  const completed = finished.length;
+  return {
+    attempts,
+    completed,
+    wins: finished.filter(x => x.run_won).length,
+    rounds: roundSummary(finished.map(x => x.final_round)),
+    planned,
+    currentRun: active ? Math.min(completed + 1, planned || completed + 1) : Math.min(completed, planned || completed),
+    active: active || null
+  };
+}

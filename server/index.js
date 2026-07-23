@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { roundSummary } from "./metrics.js";
+import { balatroProgress } from "./metrics.js";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const PROMPTS = path.join(ROOT, "benchmark", "lmqs_v1_original", "prompts", "public_dev.jsonl");
@@ -84,12 +84,15 @@ function findFiles(root, name, out = []) {
   }
   return out;
 }
-function resultFile(dir) {
+function runResults(dir) {
+  const original = readJSONL(path.join(dir, "results", "results.jsonl"));
   const rescored = path.join(dir, "results", "rescored_results.jsonl");
-  return fs.existsSync(rescored) ? rescored : path.join(dir, "results", "results.jsonl");
+  if (!fs.existsSync(rescored)) return original;
+  const overrides = new Map(readJSONL(rescored).map(x => [`${x.item_id}:${x.trial}`, x]));
+  return original.map(x => overrides.get(`${x.item_id}:${x.trial}`) || x);
 }
 function runState(id) {
-  const dir = safeRun(id), results = readJSONL(resultFile(dir));
+  const dir = safeRun(id), results = runResults(dir);
   const schedule = fs.existsSync(path.join(dir, "schedule.json")) ? readJSON(path.join(dir, "schedule.json")) : [];
   const config = fs.existsSync(path.join(dir, "ui-config.json")) ? readJSON(path.join(dir, "ui-config.json")) : {};
   const proc = processes.get(id);
@@ -137,10 +140,15 @@ function spawnLogged(id, command, args, cwd, logBase) {
 }
 function isAlive(child) { return Boolean(child && child.exitCode === null); }
 function killTree(child) {
-  if (!isAlive(child)) return;
+  if (!isAlive(child)) return Promise.resolve();
   if (process.platform === "win32") {
-    spawn("taskkill", ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" });
-  } else child.kill("SIGKILL");
+    return new Promise(resolve => {
+      const killer=spawn("taskkill", ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" });
+      killer.once("exit",resolve); killer.once("error",resolve);
+    });
+  }
+  child.kill("SIGKILL");
+  return new Promise(resolve => child.once("exit",resolve));
 }
 function finalizeTermination(id, rec) {
   if (isAlive(rec.child) || isAlive(rec.balatro)) return;
@@ -159,15 +167,12 @@ function requestTermination(id, rec) {
     rec.balatro.once("exit", () => finalizeTermination(id, rec));
     rec.balatro.kill();
   }
-  setTimeout(() => {
-    killTree(rec.child);
-    killTree(rec.balatro);
-    const check = setInterval(() => {
-      if (!isAlive(rec.child) && !isAlive(rec.balatro)) {
-        clearInterval(check); finalizeTermination(id, rec);
-      }
-    }, 200);
-    setTimeout(() => clearInterval(check), 10000);
+  setTimeout(async () => {
+    await Promise.all([killTree(rec.child),killTree(rec.balatro)]);
+    // taskkill /T has now exited, so its target trees are gone even if Node's
+    // ChildProcess objects did not receive an exit event on Windows.
+    rec.child=null; rec.balatro=null;
+    finalizeTermination(id,rec);
   }, 10000);
 }
 async function preflightProvider(config) {
@@ -254,22 +259,16 @@ function balatroState(scope = null) {
   const roots = scope ? [path.join(scope, "runs")] : [BALATRO_RUNS, RUNS];
   const statsFiles = roots.flatMap(root => findFiles(root, "stats.json"));
   const attempts = statsFiles.flatMap(file => { try { return [{ ...readJSON(file), path: path.relative(ROOT, path.dirname(file)) }]; } catch { return []; } });
-  const completed = attempts.filter(x => x.run_completed && Number.isFinite(x.final_round));
   const activeStates = roots.flatMap(root => findFiles(root, "gamestates.jsonl")).flatMap(file => {
     const rows = readJSONL(file); return rows.length && !fs.existsSync(path.join(path.dirname(file), "stats.json")) ? [rows.at(-1)] : [];
   });
   const active = activeStates.at(-1) || null;
   const currentBlind = active ? Object.values(active.blinds || {}).find(x => x.status === "CURRENT") : null;
   const planned = scope && fs.existsSync(path.join(scope, "ui-config.json")) ? Number(readJSON(path.join(scope, "ui-config.json")).plannedGames || 0) : null;
-  return {
-    attempts, completed: completed.length, wins: completed.filter(x => x.run_won).length,
-    rounds: roundSummary(completed.map(x => x.final_round)),
-    planned, currentRun: active ? Math.min(completed.length + 1, planned || completed.length + 1) : completed.length,
-    active: active ? {
+  return balatroProgress(attempts,active ? {
       round: active.round_num, ante: active.ante_num, state: active.state, cash: active.money,
       score: active.round?.chips, scoreNeeded: currentBlind?.score, blind: currentBlind?.name, seed: active.seed
-    } : null
-  };
+    } : null,planned);
 }
 
 const server = http.createServer(async (req, res) => {
@@ -296,7 +295,7 @@ const server = http.createServer(async (req, res) => {
     const trialMatch = url.pathname.match(/^\/api\/runs\/([^/]+)\/trials\/([A-Z]\d+[a-z]?)\/(\d+)$/);
     if (trialMatch && req.method === "GET") {
       const dir = safeRun(trialMatch[1]);
-      const result = readJSONL(resultFile(dir)).find(r => r.item_id === trialMatch[2] && r.trial === Number(trialMatch[3]));
+      const result = runResults(dir).find(r => r.item_id === trialMatch[2] && r.trial === Number(trialMatch[3]));
       if (!result) return json(res, 404, { error: "Trial result not found" });
       const responseFile = result.raw_response_path ? safeEvidencePath(dir, result.raw_response_path) : null;
       const requestFile = responseFile ? responseFile.replace(`${path.sep}responses${path.sep}`, `${path.sep}requests${path.sep}`) : null;

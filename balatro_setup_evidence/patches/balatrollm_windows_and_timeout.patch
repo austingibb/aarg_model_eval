@@ -1,0 +1,41 @@
+diff --git a/src/balatrollm/bot.py b/src/balatrollm/bot.py
+--- a/src/balatrollm/bot.py
++++ b/src/balatrollm/bot.py
+@@
+         self._balatro = BalatroClient(
+             host=self.config.host,
+             port=self.port,
++            timeout=240.0,
+         )
+@@
+-                await self._balatro.call(
+-                    "screenshot",
+-                    {"path": str(self._collector.screenshot_dir / f"{custom_id}.png")},
++                await asyncio.wait_for(
++                    self._balatro.call(
++                        "screenshot",
++                        {
++                            "path": str(
++                                self._collector.screenshot_dir / f"{custom_id}.png"
++                            )
++                        },
++                    ),
++                    timeout=10.0,
+                 )
+-            except BalatroError as e:
++            except (BalatroError, httpx.HTTPError, TimeoutError) as e:
+                 logger.warning(f"Screenshot failed: {e}")
+diff --git a/src/balatrollm/collector.py b/src/balatrollm/collector.py
+--- a/src/balatrollm/collector.py
++++ b/src/balatrollm/collector.py
+@@
+ import json
++import re
+ import statistics
+@@
+     else:
+         vendor, model = "other", task.model
++    # Model identifiers may be absolute Windows paths when served by llama.cpp.
++    # Keep the exact identifier in task metadata, but make path components safe.
++    vendor = re.sub(r'[<>:"/\\|?*]', "_", vendor)
++    model = re.sub(r'[<>:"/\\|?*]', "_", model)

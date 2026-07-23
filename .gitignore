@@ -1,0 +1,23 @@
+__pycache__/
+*.pyc
+.venv/
+external/
+*.tmp
+.env
+.env.*
+!.env.example
+node_modules/
+dist/
+ui-runs/
+.tools/
+
+# Generated evaluation evidence and verbose runtime data
+runs/
+logs/
+outputs/
+records/
+journals/
+balatro_setup_evidence/runs/
+balatro_setup_evidence/**/*_logs/
+balatro_setup_evidence/**/*.log
+balatro_setup_evidence/*.log

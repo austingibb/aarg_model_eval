@@ -1,0 +1,21 @@
+{
+  "name": "aarg-model-eval-ui",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "concurrently -n api,ui -c cyan,magenta \"npm:api\" \"npm:ui\"",
+    "api": "node server/index.js",
+    "ui": "vite --host 127.0.0.1",
+    "build": "vite build",
+    "test": "node --test --test-isolation=none server/*.test.js"
+  },
+  "dependencies": {
+    "@vitejs/plugin-react": "^5.0.0",
+    "concurrently": "^9.2.0",
+    "vite": "^7.0.0",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0"
+  },
+  "devDependencies": {}
+}

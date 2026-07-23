@@ -1,0 +1,5 @@
+BalatroLLM 6269c592ac4d4534934701f42773256342457b69 (package 1.1.1)
+BalatroBot e7c6db8a9ad88318f6e4128eefd6e61aafc94885 (installed Python package 1.5.2)
+Steamodded f8e4ae060df0e42ce698ffaf901a39a6ef424c0f (1.0.0-beta-1814a)
+Lovely Injector v0.9.0
+Lovely archive SHA-256 40B994A055EE75E5F2ABA81E7AE06F2C17460E18CC346483089921899FADD1F7

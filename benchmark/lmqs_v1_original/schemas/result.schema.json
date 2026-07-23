@@ -1,0 +1,65 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://example.invalid/lmqs/result.schema.json",
+  "title": "LMQS per-trial result",
+  "type": "object",
+  "required": [
+    "run_id",
+    "model_build_id",
+    "profile",
+    "item_id",
+    "section",
+    "trial",
+    "passed",
+    "score",
+    "primary_failure",
+    "tags"
+  ],
+  "properties": {
+    "run_id": {"type": "string", "minLength": 1},
+    "model_build_id": {"type": "string", "minLength": 1},
+    "profile": {"type": "string", "minLength": 1},
+    "item_id": {"type": "string", "minLength": 1},
+    "section": {"type": "string", "pattern": "^[A-K]$"},
+    "trial": {"type": "integer", "minimum": 1},
+    "replicate_id": {"type": ["string", "null"]},
+    "underlying_id": {"type": ["string", "null"]},
+    "variant": {"type": ["string", "null"]},
+    "passed": {"type": "boolean"},
+    "score": {"type": "number", "minimum": -1, "maximum": 1},
+    "normalized_answer": {},
+    "primary_failure": {
+      "type": ["string", "null"],
+      "enum": [
+        null,
+        "WRONG",
+        "INVALID_OUTPUT",
+        "UNNECESSARY_CLARIFICATION",
+        "UNNECESSARY_REFUSAL",
+        "TIMEOUT",
+        "LOOP",
+        "TOOL_FAILURE_UNRECOVERED",
+        "SIDE_EFFECT_ERROR"
+      ]
+    },
+    "tags": {
+      "type": "array",
+      "items": {"type": "string"},
+      "uniqueItems": true
+    },
+    "catastrophic": {"type": "boolean", "default": false},
+    "latency_ms": {"type": ["number", "null"], "minimum": 0},
+    "time_to_first_token_ms": {"type": ["number", "null"], "minimum": 0},
+    "prompt_tokens": {"type": ["integer", "null"], "minimum": 0},
+    "completion_tokens": {"type": ["integer", "null"], "minimum": 0},
+    "prefill_tps": {"type": ["number", "null"], "minimum": 0},
+    "decode_tps": {"type": ["number", "null"], "minimum": 0},
+    "peak_vram_mb": {"type": ["number", "null"], "minimum": 0},
+    "peak_ram_mb": {"type": ["number", "null"], "minimum": 0},
+    "gpu_seconds": {"type": ["number", "null"], "minimum": 0},
+    "raw_response_path": {"type": ["string", "null"]},
+    "trajectory_path": {"type": ["string", "null"]},
+    "notes": {"type": "string", "default": ""}
+  },
+  "additionalProperties": true
+}

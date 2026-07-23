@@ -1,0 +1,39 @@
+parallel: 1
+
+# LMQS Stage 1: first five predeclared unique seeds, two attempts each.
+seed:
+  - A7K9M2Q
+  - A7K9M2Q
+  - B4R8T6Y
+  - B4R8T6Y
+  - C2N5P7X
+  - C2N5P7X
+  - D9H3V6L
+  - D9H3V6L
+  - E5S8W2K
+  - E5S8W2K
+
+deck:
+  - RED
+
+stake:
+  - WHITE
+
+strategy:
+  - default
+
+model:
+  - C:\Users\austi\Downloads\Qwen3.6-27B-MTP-UD-Q5_K_XL.gguf
+
+model_config:
+  temperature: 1.0
+  max_tokens: 4096
+  parallel_tool_calls: false
+  extra_body:
+    usage:
+      include: true
+
+host: 127.0.0.1
+port: 12346
+base_url: http://127.0.0.1:8083/v1
+api_key: local-placeholder

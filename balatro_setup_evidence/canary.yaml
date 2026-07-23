@@ -1,0 +1,22 @@
+parallel: 1
+seed:
+  - A7K9M2Q
+deck:
+  - RED
+stake:
+  - WHITE
+strategy:
+  - default
+model:
+  - C:\Users\austi\Downloads\Qwen3.6-27B-MTP-UD-Q5_K_XL.gguf
+model_config:
+  temperature: 1.0
+  max_tokens: 4096
+  parallel_tool_calls: false
+  extra_body:
+    usage:
+      include: true
+host: 127.0.0.1
+port: 12346
+base_url: http://127.0.0.1:8083/v1
+api_key: local-placeholder

@@ -1,0 +1,38 @@
+suite_version: 1.0.0
+run_id: null
+model:
+  display_name: null
+  checkpoint: null
+  revision: null
+  quantization: null
+  model_file_sha256: null
+  chat_template_sha256: null
+engine:
+  name: null
+  revision: null
+  command_line: null
+  tool_parser: null
+hardware:
+  gpu: []
+  cpu: null
+  ram_mb: null
+residency:
+  gpu_layers: null
+  cpu_offload_mb: null
+  kv_cache_type: null
+  context_length: null
+profile:
+  name: deployment
+  temperature: null
+  top_p: null
+  top_k: null
+  min_p: null
+  repetition_penalty: null
+  max_output_tokens: null
+  seed: null
+concurrency: 1
+prompt_pack_sha256: null
+answer_key_sha256: null
+started_at: null
+finished_at: null
+notes: ""

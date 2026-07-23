@@ -1,0 +1,1 @@
+run_id,model_build_id,profile,item_id,section,trial,replicate_id,underlying_id,variant,passed,score,primary_failure,tags,catastrophic,latency_ms,time_to_first_token_ms,prompt_tokens,completion_tokens,prefill_tps,decode_tps,peak_vram_mb,peak_ram_mb,gpu_seconds,raw_response_path,trajectory_path,notes

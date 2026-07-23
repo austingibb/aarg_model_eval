@@ -1,0 +1,79 @@
+################################################################################
+# LMQS v1.0 — BalatroLLM qualification template
+#
+# Before running:
+# - Pin exact BalatroBot and BalatroLLM revisions in the run manifest.
+# - Hash the selected strategy's manifest.json, STRATEGY.md.jinja,
+#   GAMESTATE.md.jinja, MEMORY.md.jinja, and TOOLS.json.
+# - Replace all MODEL/PROFILE placeholders with the deployment configuration.
+# - Set BALATROLLM_BASE_URL and BALATROLLM_API_KEY in the environment.
+################################################################################
+
+parallel: 1
+
+# Ten unique seeds, each repeated three times. Repeats estimate model stochasticity;
+# unique seeds estimate game-state generalization.
+seed:
+  - A7K9M2Q
+  - A7K9M2Q
+  - A7K9M2Q
+  - B4R8T6Y
+  - B4R8T6Y
+  - B4R8T6Y
+  - C2N5P7X
+  - C2N5P7X
+  - C2N5P7X
+  - D9H3V6L
+  - D9H3V6L
+  - D9H3V6L
+  - E5S8W2K
+  - E5S8W2K
+  - E5S8W2K
+  - F7M4Q9R
+  - F7M4Q9R
+  - F7M4Q9R
+  - G3T6Y8N
+  - G3T6Y8N
+  - G3T6Y8N
+  - H8P2X5V
+  - H8P2X5V
+  - H8P2X5V
+  - J4K7L9S
+  - J4K7L9S
+  - J4K7L9S
+  - K6N3R8W
+  - K6N3R8W
+  - K6N3R8W
+
+deck:
+  - RED
+
+stake:
+  - WHITE
+
+strategy:
+  - default
+
+model:
+  - local/model-id
+
+# These are placeholders, not universal recommendations. Use the exact deployment
+# profile and record the accepted server-side values in the run manifest.
+model_config:
+  temperature: 1.0
+  max_tokens: 4096
+  parallel_tool_calls: false
+  extra_body:
+    usage:
+      include: true
+
+# Optional connection settings; environment variables are preferred.
+# base_url: http://127.0.0.1:8080/v1
+# api_key: local-placeholder
+
+# Suggested BalatroBot environment variables for comparable automated runs:
+# BALATROBOT_FAST=1
+# BALATROBOT_HEADLESS=1
+# BALATROBOT_RENDER_ON_API=0
+# BALATROBOT_AUDIO=0
+# BALATROBOT_NO_SHADERS=1

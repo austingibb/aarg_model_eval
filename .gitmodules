@@ -1,0 +1,10 @@
+[submodule "vendor/balatrollm"]
+	path = vendor/balatrollm
+	url = https://github.com/coder/balatrollm.git
+	ignore = dirty
+[submodule "vendor/balatrobot"]
+	path = vendor/balatrobot
+	url = https://github.com/coder/balatrobot.git
+[submodule "vendor/smods"]
+	path = vendor/smods
+	url = https://github.com/Steamodded/smods.git

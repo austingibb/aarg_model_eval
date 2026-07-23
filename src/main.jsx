@@ -53,13 +53,12 @@ function App() {
 
   return <div className="app">
     <header>
-      <button className="brand" onClick={() => setPage("home")}><span className="brandmark">A</span><span>AARG <b>QUALIFY</b></span></button>
+      <button className="brand" onClick={() => setPage("home")}><span className="brandmark">A</span><span>AARG LOCAL MODEL QUALIFICATION SUITE</span></button>
       <nav>
         <button className={page === "home" ? "on" : ""} onClick={() => setPage("home")}>Overview</button>
         <button className={page === "run" ? "on" : ""} onClick={() => { setActiveId(live?.id || null); setPage("run"); }}>Live run</button>
         <button className={["runs","runDetail"].includes(page) ? "on" : ""} onClick={() => setPage("runs")}>Runs</button>
       </nav>
-      <div className="local"><i/> LOCAL ONLY</div>
     </header>
     <main>
       {page === "home" && <Home runs={runs} catalog={catalog} onStart={() => setPage("new")} onOpen={id => openRun(id, true)}/>}
@@ -108,7 +107,7 @@ function Home({ runs, catalog, onStart, onOpen }) {
   const latest = runs[0];
   return <>
     <section className="hero">
-      <div className="eyebrow">LOCAL MODEL QUALIFICATION SUITE · V1.0</div>
+      <div className="eyebrow">LOCAL MODEL QUALIFICATION SUITE · V1.0.1</div>
       <h1>Know what your model<br/><em>can actually do.</em></h1>
       <p>Run reproducible reasoning, reliability, tool-use, and Balatro evaluations against any OpenAI-compatible model—without sending benchmark keys to it.</p>
       <div className="actions"><button className="primary" onClick={onStart}>Start a test <span>→</span></button><span className="hint">56 public-dev items + Balatro · 9 groups · auditable evidence</span></div>

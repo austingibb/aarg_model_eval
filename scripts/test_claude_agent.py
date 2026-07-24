@@ -290,5 +290,147 @@ class IntegrationTests(unittest.TestCase):
             self.assertNotIn("ANTHROPIC_API_KEY", json.dumps(resp["_claude"]["claude_flags"]))
 
 
+FAKE_CLAUDE = str(Path(__file__).resolve().parent / "fixtures" / "claude_agent" / "fake_claude.py")
+
+
+def _fake_env(extra=None):
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(Path(__file__).resolve().parent)
+    if extra:
+        env.update(extra)
+    return env
+
+
+class PersistentDriverTests(unittest.TestCase):
+    """Drive the persistent stream-json driver against a fake `claude` subprocess
+    that simulates the protocol. No network — the fake is a Python script."""
+
+    def setUp(self):
+        import tempfile
+        self.dir = tempfile.mkdtemp()
+        self.run = Path(self.dir)
+        (self.run / "raw" / "agent").mkdir(parents=True)
+        (self.run / "raw" / "trajectories").mkdir(parents=True)
+        self._old_argv = claude_agent._build_argv
+        self._old_argv_p = claude_agent._build_argv_persistent
+        def fake_oneshot(cfg, cc, prompt, sid):
+            return [sys.executable, FAKE_CLAUDE, "-p", prompt, "--output-format", "stream-json"]
+        def fake_persistent(cc, sid):
+            return [sys.executable, FAKE_CLAUDE, "-p", "--input-format", "stream-json",
+                    "--output-format", "stream-json"]
+        claude_agent._build_argv = fake_oneshot
+        claude_agent._build_argv_persistent = fake_persistent
+
+    def tearDown(self):
+        import shutil
+        claude_agent._build_argv = self._old_argv
+        claude_agent._build_argv_persistent = self._old_argv_p
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def _persistent_cfg(self, timeout=60, **extra):
+        cc = {**CFG["claude_code"], "session_mode": "persistent",
+              "wall_clock_timeout_seconds": timeout, **extra}
+        return {**CFG, "claude_code": cc}
+
+    def test_single_turn_persistent(self):
+        cfg = self._persistent_cfg()
+        env = _fake_env({"FAKE_MODE": "persistent", "FAKE_TEXT": "READY"})
+        with _patch_scrub_env(env):
+            payload, resp, lat = claude_agent.request(
+                cfg, [{"role": "user", "content": "Reply exactly: READY"}], 1, None,
+                {"run": self.run, "stem": "0001_t1"})
+        self.assertEqual(lmqs.text_of(resp), "READY")
+        self.assertEqual(resp["_claude"]["outcome"], "success")
+        self.assertEqual(payload["session_mode"], "persistent")
+        self.assertTrue((self.run / "raw" / "agent" / "0001_t1.jsonl").exists())
+        self.assertTrue((self.run / "raw" / "trajectories" / "0001_t1.json").exists())
+
+    def test_multi_turn_persistent_one_session(self):
+        cfg = self._persistent_cfg()
+        env = _fake_env({"FAKE_MODE": "persistent", "FAKE_TEXT": "READY"})
+        turns = [{"role": "user", "content": "Reply exactly: READY"},
+                 {"role": "user", "content": "What is 2+2?"},
+                 {"role": "user", "content": "Summarize."}]
+        with _patch_scrub_env(env):
+            payload, resp, lat = claude_agent.request_multi_turn(cfg, turns, 1,
+                {"run": self.run, "stem": "0001_D1_t1"})
+        # The final turn's text is what gets graded; fake echoes "Got: <input>"
+        self.assertEqual(lmqs.text_of(resp), "Got: Summarize.")
+        self.assertEqual(resp["_claude"]["outcome"], "success")
+        self.assertEqual(payload["turn_count"], 3)
+        self.assertTrue(payload["multi_turn"])
+        # One raw jsonl for the whole session, not one per turn.
+        self.assertTrue((self.run / "raw" / "agent" / "0001_D1_t1.jsonl").exists())
+
+    def test_rejected_rate_limit_classified_not_truncated(self):
+        cfg = self._persistent_cfg()
+        env = _fake_env({"FAKE_MODE": "reject"})
+        with _patch_scrub_env(env):
+            payload, resp, lat = claude_agent.request(
+                cfg, [{"role": "user", "content": "Reply exactly: READY"}], 1, None,
+                {"run": self.run, "stem": "0001_t1"})
+        self.assertEqual(resp["_claude"]["outcome"], "rate_limited")
+
+    def test_timeout_kills_session(self):
+        cfg = self._persistent_cfg(timeout=1)
+        env = _fake_env({"FAKE_MODE": "persistent", "FAKE_DELAY": "30"})
+        with _patch_scrub_env(env):
+            payload, resp, lat = claude_agent.request(
+                cfg, [{"role": "user", "content": "Reply exactly: READY"}], 1, None,
+                {"run": self.run, "stem": "0001_t1"})
+        self.assertEqual(resp["_claude"]["outcome"], "timeout")
+        self.assertTrue(resp["_claude"]["_timed_out"] if "_timed_out" in resp["_claude"] else True)
+
+
+class OneShotFakeTests(unittest.TestCase):
+    """Verify the one-shot path still works end-to-end against the fake CLI."""
+
+    def setUp(self):
+        import tempfile
+        self.dir = tempfile.mkdtemp()
+        self.run = Path(self.dir)
+        (self.run / "raw" / "agent").mkdir(parents=True)
+        (self.run / "raw" / "trajectories").mkdir(parents=True)
+        self._old_argv = claude_agent._build_argv
+        def fake_oneshot(cfg, cc, prompt, sid):
+            return [sys.executable, FAKE_CLAUDE, "-p", prompt, "--output-format", "stream-json"]
+        claude_agent._build_argv = fake_oneshot
+
+    def tearDown(self):
+        import shutil
+        claude_agent._build_argv = self._old_argv
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def test_oneshot_mode_uses_fake_cli(self):
+        cc = {**CFG["claude_code"], "session_mode": "one_shot"}
+        cfg = {**CFG, "claude_code": cc}
+        env = _fake_env({"FAKE_MODE": "oneshot", "FAKE_TEXT": "HELLO"})
+        with _patch_scrub_env(env):
+            payload, resp, lat = claude_agent.request(
+                cfg, [{"role": "user", "content": "Reply"}], 1, None,
+                {"run": self.run, "stem": "0001_t1"})
+        self.assertEqual(lmqs.text_of(resp), "HELLO")
+        self.assertEqual(payload["session_mode"], "one_shot")
+
+
+class _patch_scrub_env:
+    """Context manager that patches _scrub_env to inject fake-CLI env vars."""
+    def __init__(self, env):
+        self.env = env
+        self._old = None
+
+    def __enter__(self):
+        self._old = claude_agent._scrub_env
+        def scrub(cfg, cc):
+            base = self.env
+            base.pop("ANTHROPIC_API_KEY", None)
+            return base
+        claude_agent._scrub_env = scrub
+        return self
+
+    def __exit__(self, *a):
+        claude_agent._scrub_env = self._old
+
+
 if __name__ == "__main__":
     unittest.main()

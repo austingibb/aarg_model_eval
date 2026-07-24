@@ -20,7 +20,7 @@ direct Messages API calls.
 """
 from __future__ import annotations
 
-import hashlib, json, os, signal, subprocess, threading, time, uuid
+import hashlib, json, os, queue, signal, subprocess, threading, time, uuid
 from pathlib import Path
 from typing import Any
 
@@ -170,21 +170,19 @@ def _scrub_env(cfg: dict, cc: dict) -> dict:
     return env
 
 
-def _build_argv(cfg: dict, cc: dict, prompt: str, session_id: str) -> list[str]:
-    from lmqs import CLAUDE_BIN
-    argv = [CLAUDE_BIN, "-p", prompt, "--output-format", "stream-json", "--verbose"]
+def _common_flags(cc: dict) -> list[str]:
+    """Flags shared by one-shot and persistent modes. Isolation is cheapest first:
+    clean cwd -> setting-sources "" -> strict-mcp -> safe_mode (subscription) or
+    bare (api_key). bare/safe-mode are mutually exclusive."""
+    argv = ["--permission-mode", cc.get("permission_mode", "dontAsk")]
     if cc.get("model"):
         argv += ["--model", cc["model"]]
-    argv += ["--session-id", session_id, "--permission-mode", cc.get("permission_mode", "dontAsk")]
     if cc.get("allowed_tools"):
         argv += ["--allowedTools", ",".join(cc["allowed_tools"])]
     if cc.get("max_turns") is not None:
         argv += ["--max-turns", str(cc["max_turns"])]
     if cc.get("max_budget_usd") is not None:
         argv += ["--max-budget-usd", str(cc["max_budget_usd"])]
-    # Isolation, cheapest first: clean cwd -> setting-sources "" -> strict-mcp ->
-    # safe_mode (subscription) or bare (api_key). The bare/safe-mode choice is
-    # mutually exclusive; bare is the auth-constrained minimal mode.
     if cc.get("use_bare"):
         argv += ["--bare"]
     elif cc.get("use_safe_mode"):
@@ -197,6 +195,22 @@ def _build_argv(cfg: dict, cc: dict, prompt: str, session_id: str) -> list[str]:
     if cc.get("append_system_prompt_file"):
         argv += ["--append-system-prompt-file", cc["append_system_prompt_file"]]
     return argv
+
+
+def _build_argv(cfg: dict, cc: dict, prompt: str, session_id: str) -> list[str]:
+    """One-shot: `-p <prompt>` with text output replaced by stream-json. stdin
+    from null — one-shot `-p` stalls 3s on stdin otherwise."""
+    from lmqs import CLAUDE_BIN
+    return [CLAUDE_BIN, "-p", prompt, "--output-format", "stream-json", "--verbose",
+            "--session-id", session_id, *_common_flags(cc)]
+
+
+def _build_argv_persistent(cc: dict, session_id: str) -> list[str]:
+    """Persistent: one long-lived process fed newline-delimited stream-json user
+    messages on stdin. `--input-format stream-json` only works with --print."""
+    from lmqs import CLAUDE_BIN
+    return [CLAUDE_BIN, "-p", "--input-format", "stream-json", "--output-format",
+            "stream-json", "--verbose", "--session-id", session_id, *_common_flags(cc)]
 
 
 def _kill_tree(proc: subprocess.Popen) -> None:
@@ -314,19 +328,54 @@ def _synthesize(parsed: dict, cfg: dict, cc: dict, argv: list[str], exit_code: i
     return response
 
 
+def _persist_artifacts(run: Path, stem: str, raw_events: str, stderr: str,
+                       parsed: dict, timed_out: bool, exit_code: int | None) -> None:
+    """Two artifacts per case: raw/agent/<stem>.jsonl (bytes exactly as received,
+    source of truth) and raw/trajectories/<stem>.json (parsed)."""
+    raw_path = run / "raw" / "agent" / f"{stem}.jsonl"
+    raw_path.parent.mkdir(parents=True, exist_ok=True)
+    raw_path.write_text(raw_events, encoding="utf-8")
+    if stderr.strip():
+        (run / "raw" / "agent" / f"{stem}.stderr.log").write_text(stderr, encoding="utf-8")
+    traj = dict(parsed)
+    traj["_stderr"] = stderr
+    traj["_timed_out"] = timed_out
+    traj["_exit_code"] = exit_code
+    traj_path = run / "raw" / "trajectories" / f"{stem}.json"
+    traj_path.parent.mkdir(parents=True, exist_ok=True)
+    traj_path.write_text(json.dumps(traj, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+                         encoding="utf-8")
+
+
 def request(cfg: dict, messages: list[dict], seed: int, tools: dict | None = None,
             ctx: dict | None = None) -> tuple[dict, dict, float]:
-    """One-shot Claude Code backend. Returns the same (payload, response, latency)
-    three-tuple as lmqs.request(); `response` is synthesized into OpenAI shape so
-    text_of()/calls_of()/auto_grade()/the frozen scorer all run unchanged.
+    """Route to the configured session mode. Returns the same (payload, response,
+    latency) three-tuple as lmqs.request(); `response` is synthesized into OpenAI
+    shape so text_of()/calls_of()/auto_grade()/the frozen scorer run unchanged.
 
-    `tools` is ignored here: Claude Code cannot accept arbitrary OpenAI tool
-    schemas. Section G surfaces them as an MCP server instead (claude_mcp_lmqs.py).
+    `tools` is ignored: Claude Code cannot accept arbitrary OpenAI tool schemas.
+    Section G surfaces them as an MCP server instead (claude_mcp_lmqs.py).
     `ctx` carries {"run": Path, "stem": str} for artifact paths.
     """
     if ctx is None:
         raise RuntimeError("claude_agent.request requires ctx with run/stem")
     cc = cfg.get("claude_code", {})
+    if cc.get("session_mode", "persistent") == "persistent":
+        turns = [_user_text(m) for m in messages if m.get("role") == "user"]
+        return _request_persistent(cfg, cc, turns, seed, ctx)
+    return _request_oneshot(cfg, cc, messages, seed, ctx)
+
+
+def _user_text(message: dict) -> str:
+    content = message.get("content", "")
+    if isinstance(content, list):
+        return "\n".join(b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text")
+    return str(content)
+
+
+def _request_oneshot(cfg: dict, cc: dict, messages: list[dict], seed: int,
+                    ctx: dict) -> tuple[dict, dict, float]:
+    """One-shot: spawn `claude -p <prompt>` per case, stdin from null."""
     run: Path = ctx["run"]
     stem = ctx["stem"]
     session_id = str(uuid.uuid4())
@@ -339,26 +388,214 @@ def request(cfg: dict, messages: list[dict], seed: int, tools: dict | None = Non
     started = time.perf_counter()
     stdout, stderr, exit_code, timed_out = _spawn_and_collect(argv, timeout_s, cwd, env)
     wall_ms = (time.perf_counter() - started) * 1000
-    # Persist two artifacts per case: raw bytes (source of truth) + parsed trajectory.
-    raw_path = run / "raw" / "agent" / f"{stem}.jsonl"
-    raw_path.parent.mkdir(parents=True, exist_ok=True)
-    raw_path.write_text(stdout, encoding="utf-8")
     parsed = parse_stream(stdout)
-    if stderr.strip():
-        (run / "raw" / "agent" / f"{stem}.stderr.log").write_text(stderr, encoding="utf-8")
-    traj_path = run / "raw" / "trajectories" / f"{stem}.json"
-    traj_path.parent.mkdir(parents=True, exist_ok=True)
-    traj = dict(parsed)
-    traj["_stderr"] = stderr
-    traj["_timed_out"] = timed_out
-    traj["_exit_code"] = exit_code
-    traj_path.write_text(json.dumps(traj, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
-                         encoding="utf-8")
+    _persist_artifacts(run, stem, stdout, stderr, parsed, timed_out, exit_code)
     outcome = "timeout" if timed_out else parsed["outcome"]
     response = _synthesize(parsed, cfg, cc, argv, exit_code, wall_ms, outcome, session_id, stem, run)
     _maybe_clean_cwd(cc, cwd, outcome)
-    payload = {"backend": "claude_code", "prompt": prompt, "session_id": session_id,
-               "argv": argv, "seed": seed}
+    payload = {"backend": "claude_code", "session_mode": "one_shot", "prompt": prompt,
+               "session_id": session_id, "argv": argv, "seed": seed}
+    return payload, response, wall_ms
+
+
+# After this much idle time with no new events, having already seen assistant
+# text for the current turn, the turn is considered complete. Only matters when
+# the CLI emits no `result` event for a turn (e.g. a rejected rate-limit request
+# keeps the session alive rather than terminating the turn).
+_PERSISTENT_IDLE_DONE = 5.0
+
+
+class _PersistentDriver:
+    """Drives one long-lived `claude -p --input-format stream-json` process across
+    multiple turns. Each turn: write a stream-json user message to stdin, read
+    stdout events until the turn's `result` event (the authoritative boundary),
+    then proceed. Read stdout/stderr on threads — never communicate() on a live
+    stream (Claude Code waits up to 30s for a backed-up consumer before exiting)."""
+
+    def __init__(self, argv: list[str], cwd: Path, env: dict, timeout_s: float,
+                 idle_done: float = _PERSISTENT_IDLE_DONE):
+        self.argv = argv
+        self.cwd = cwd
+        self.env = env
+        self.timeout_s = timeout_s
+        self.idle_done = idle_done
+        self._proc: subprocess.Popen | None = None
+        self._outq: queue.Queue = queue.Queue()
+        self._errq: queue.Queue = queue.Queue()
+
+    def _start(self) -> None:
+        creation = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
+        self._proc = subprocess.Popen(self.argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                     stderr=subprocess.PIPE, cwd=str(self.cwd), env=self.env,
+                                     creationflags=creation)
+        threading.Thread(target=self._line_reader, args=(self._proc.stdout, self._outq), daemon=True).start()
+        threading.Thread(target=self._line_reader, args=(self._proc.stderr, self._errq), daemon=True).start()
+
+    @staticmethod
+    def _line_reader(stream, q: queue.Queue) -> None:
+        buf = ""
+        for chunk in iter(lambda: stream.readline(), b""):
+            buf += chunk.decode("utf-8", "replace")
+            if "\n" in buf:
+                line, buf = buf.split("\n", 1)
+                q.put(line)
+        if buf:
+            q.put(buf)
+        q.put(None)  # EOF sentinel
+
+    def _read_turn(self, deadline: float) -> tuple[list[str], str | None]:
+        """Read events for one turn until its result boundary. Returns
+        (turn_lines, status) where status in {result, eof, idle, rejected, timeout}."""
+        lines: list[str] = []
+        idle = 0.0
+        saw_assistant_text = False
+        status = None
+        while status is None:
+            remaining = deadline - time.perf_counter()
+            if remaining <= 0:
+                status = "timeout"
+                break
+            try:
+                line = self._outq.get(timeout=min(remaining, 0.5))
+            except queue.Empty:
+                if saw_assistant_text:
+                    idle += 0.5
+                    if idle >= self.idle_done:
+                        status = "idle"
+                continue
+            if line is None:  # EOF
+                status = "eof"
+                break
+            lines.append(line)
+            try:
+                ev = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            t = ev.get("type")
+            if t == "result":
+                status = "result"
+            elif t == "rate_limit_event":
+                info = ev.get("rate_limit_info") or {}
+                if info.get("status") == "rejected":
+                    status = "rejected"
+            elif t == "assistant":
+                for b in (ev.get("message") or {}).get("content") or []:
+                    if isinstance(b, dict) and b.get("type") == "text" and b.get("text"):
+                        saw_assistant_text = True
+        return lines, status
+
+    def run(self, turns: list[str]) -> tuple[list[str], bool, int | None, str | None]:
+        """Drive all turns. Returns (all_events, timed_out, exit_code, terminal_status)."""
+        self._start()
+        assert self._proc is not None
+        all_events: list[str] = []
+        timed_out = False
+        terminal_status = None
+        deadline = time.perf_counter() + self.timeout_s
+        try:
+            for turn_text in turns:
+                if time.perf_counter() >= deadline:
+                    timed_out = True
+                    break
+                msg = {"type": "user", "message": {"role": "user",
+                       "content": [{"type": "text", "text": turn_text}]}}
+                try:
+                    self._proc.stdin.write((json.dumps(msg) + "\n").encode())
+                    self._proc.stdin.flush()
+                except (BrokenPipeError, OSError):
+                    break
+                turn_lines, status = self._read_turn(deadline)
+                all_events += turn_lines
+                if status == "timeout":
+                    timed_out = True
+                    terminal_status = "timeout"
+                    break
+                if status == "eof":
+                    terminal_status = "eof"
+                    break
+                if status in ("idle", "rejected", "result"):
+                    terminal_status = status
+            try:
+                if self._proc.stdin:
+                    self._proc.stdin.close()
+            except Exception:
+                pass
+        finally:
+            if self._proc and self._proc.poll() is None:
+                _kill_tree(self._proc)
+            if self._proc:
+                try:
+                    self._proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    pass
+                for s in (self._proc.stdout, self._proc.stderr, self._proc.stdin):
+                    if s:
+                        try: s.close()
+                        except Exception: pass
+        stderr = self._drain_stderr()
+        # Re-emit stderr as synthetic events? No — stderr stays a side artifact.
+        # Append a marker so the raw log is honest about an idle/rejected end.
+        if terminal_status in ("idle", "rejected", "eof") and terminal_status:
+            all_events.append(json.dumps({"type": "_session_end", "status": terminal_status}))
+        return all_events, timed_out, self._proc.returncode if self._proc else None, terminal_status
+
+    def _drain_stderr(self) -> str:
+        out = []
+        while True:
+            try:
+                line = self._errq.get(timeout=1.0)
+            except queue.Empty:
+                break
+            if line is None:
+                break
+            out.append(line)
+        return "\n".join(out)
+
+
+def _request_persistent(cfg: dict, cc: dict, turns: list[str], seed: int,
+                       ctx: dict) -> tuple[dict, dict, float]:
+    """Persistent: one long-lived process fed turn-by-turn on stdin. The session
+    maintains its own context; Claude Code's context compaction stands in for
+    MEMORY.md (the deliberate architectural difference §9 documents)."""
+    run: Path = ctx["run"]
+    stem = ctx["stem"]
+    session_id = str(uuid.uuid4())
+    cwd = _make_cwd(run, stem)
+    argv = _build_argv_persistent(cc, session_id)
+    env = _scrub_env(cfg, cc)
+    timeout_s = float(cc.get("wall_clock_timeout_seconds", 900))
+    started = time.perf_counter()
+    driver = _PersistentDriver(argv, cwd, env, timeout_s)
+    all_events, timed_out, exit_code, terminal_status = driver.run(turns)
+    wall_ms = (time.perf_counter() - started) * 1000
+    raw = "\n".join(all_events)
+    stderr = driver._drain_stderr() if all_events else ""
+    parsed = parse_stream(raw)
+    # A session that ended on a rejected rate-limit (no result event) is rate_limited
+    # even though the parser, seeing no result, calls it "truncated".
+    outcome = parsed["outcome"]
+    if terminal_status == "rejected" and outcome == "truncated":
+        outcome = "rate_limited"
+    if timed_out:
+        outcome = "timeout"
+    _persist_artifacts(run, stem, raw, stderr, parsed, timed_out, exit_code)
+    response = _synthesize(parsed, cfg, cc, argv, exit_code, wall_ms, outcome, session_id, stem, run)
+    _maybe_clean_cwd(cc, cwd, outcome)
+    payload = {"backend": "claude_code", "session_mode": "persistent", "turns": len(turns),
+               "session_id": session_id, "argv": argv, "seed": seed}
+    return payload, response, wall_ms
+
+
+def request_multi_turn(cfg: dict, turns: list[dict], seed: int,
+                       ctx: dict) -> tuple[dict, dict, float]:
+    """Drive a multi_turn item's turns through one persistent session. Returns the
+    final turn's synthesized response (the only one multi_turn items grade) plus a
+    multi-turn payload record. The session retains context across turns."""
+    cc = cfg.get("claude_code", {})
+    turn_texts = [_user_text(t) for t in turns]
+    payload, response, wall_ms = _request_persistent(cfg, cc, turn_texts, seed, ctx)
+    payload["multi_turn"] = True
+    payload["turn_count"] = len(turn_texts)
     return payload, response, wall_ms
 
 

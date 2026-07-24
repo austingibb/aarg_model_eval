@@ -426,20 +426,35 @@ def run_trials(args,cfg:dict,run:Path):
         stem=f"{s['order']:04d}_{item['item_id']}_t{s['trial']}"
         ctx={"run":run,"stem":stem}
         if item["type"]=="multi_turn":
-            messages=[]; response=None; payloads=[]
-            try:
-                for turn in item["turns"]:
-                    messages.append(turn)
-                    payload,response,lat=dispatch(cfg,messages,s["request_seed"],ctx=ctx)
-                    payloads.append(payload); messages.append({"role":"assistant","content":text_of(response)})
-            except Exception as e:
-                err={"error_type":type(e).__name__,"message":str(e),"timestamp":now(),"completed_turns":len(payloads)}
-                dump(run/f"raw/responses/{stem}.json",err)
-                row=base_row(run,cfg,item,s,0)
-                row.update({"passed":False,"score":0.0,"primary_failure":"TIMEOUT" if "timed out" in str(e).lower() else "INVALID_OUTPUT","tags":[],"catastrophic":False,"harness_failure":True,"notes":str(e)})
-                append_jsonl(result_path,row)
-                continue
-            payload={"multi_turn_requests":payloads}
+            if cfg.get("backend","openai_chat")=="claude_code":
+                # Persistent session: Claude Code retains its own context across
+                # turns (its compaction stands in for MEMORY.md). Drive all turns
+                # through one session rather than re-sending accumulated history.
+                import claude_agent
+                try:
+                    payload,response,lat=claude_agent.request_multi_turn(cfg,item["turns"],s["request_seed"],ctx)
+                except Exception as e:
+                    err={"error_type":type(e).__name__,"message":str(e),"timestamp":now(),"completed_turns":0}
+                    dump(run/f"raw/responses/{stem}.json",err)
+                    row=base_row(run,cfg,item,s,0)
+                    row.update({"passed":False,"score":0.0,"primary_failure":"TIMEOUT" if "timed out" in str(e).lower() else "INVALID_OUTPUT","tags":[],"catastrophic":False,"harness_failure":True,"notes":str(e)})
+                    append_jsonl(result_path,row)
+                    continue
+            else:
+                messages=[]; response=None; payloads=[]
+                try:
+                    for turn in item["turns"]:
+                        messages.append(turn)
+                        payload,response,lat=dispatch(cfg,messages,s["request_seed"],ctx=ctx)
+                        payloads.append(payload); messages.append({"role":"assistant","content":text_of(response)})
+                except Exception as e:
+                    err={"error_type":type(e).__name__,"message":str(e),"timestamp":now(),"completed_turns":len(payloads)}
+                    dump(run/f"raw/responses/{stem}.json",err)
+                    row=base_row(run,cfg,item,s,0)
+                    row.update({"passed":False,"score":0.0,"primary_failure":"TIMEOUT" if "timed out" in str(e).lower() else "INVALID_OUTPUT","tags":[],"catastrophic":False,"harness_failure":True,"notes":str(e)})
+                    append_jsonl(result_path,row)
+                    continue
+                payload={"multi_turn_requests":payloads}
         else:
             if item["type"]=="tool_trajectory": messages=[{"role":"user","content":item["initial_message"]}]
             tools=TOOLS if item["type"]=="tool_selection" else None

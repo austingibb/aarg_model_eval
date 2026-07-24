@@ -12,5 +12,24 @@
   "enable_thinking": null,
   "timeout_seconds": 180,
   "schedule_seed": 20260723,
-  "api_key_env": "LMQS_API_KEY"
+  "api_key_env": "LMQS_API_KEY",
+  "backend": "openai_chat",
+  "claude_code": {
+    "model": "claude-opus-5",
+    "auth_route": "subscription",
+    "allowed_tools": ["Read", "Edit", "Bash"],
+    "permission_mode": "dontAsk",
+    "max_turns": 30,
+    "wall_clock_timeout_seconds": 900,
+    "append_system_prompt": null,
+    "append_system_prompt_file": null,
+    "use_bare": null,
+    "use_safe_mode": true,
+    "retain_working_dirs": "on_failure",
+    "concurrency_limit": 1,
+    "max_budget_usd": null,
+    "session_mode": "persistent",
+    "session_persistence": true,
+    "forward_subagent_text": false
+  }
 }

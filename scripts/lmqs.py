@@ -14,6 +14,8 @@ PRIMARY_FAILURES = {None, "WRONG", "INVALID_OUTPUT", "UNNECESSARY_CLARIFICATION"
                     "UNNECESSARY_REFUSAL", "TIMEOUT", "LOOP",
                     "TOOL_FAILURE_UNRECOVERED", "SIDE_EFFECT_ERROR"}
 DISABLED_SECTIONS = {"E"}
+BACKENDS = {"openai_chat","claude_code"}
+CLAUDE_BIN = os.environ.get("LMQS_CLAUDE_BIN") or shutil.which("claude") or "claude"
 
 TOOLS = [
  {"type":"function","function":{"name":"read_file","description":"Read a file and return its content and SHA-256.","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}},
@@ -95,18 +97,72 @@ def validate_package() -> None:
 
 def get_cfg(args) -> dict:
     c=json.loads(DEFAULTS.read_text(encoding="utf-8"))
-    for k in ("base_url","model","model_path","profile","temperature","top_p","top_k","min_p","repeat_penalty","max_tokens","timeout_seconds","schedule_seed","enable_thinking","api_key_env"):
+    for k in ("base_url","model","model_path","profile","temperature","top_p","top_k","min_p","repeat_penalty","max_tokens","timeout_seconds","schedule_seed","enable_thinking","api_key_env","backend"):
         v=getattr(args,k,None)
         if v is not None: c[k]=v
+    if c.get("backend","openai_chat") not in BACKENDS: raise RuntimeError(f"unknown backend {c['backend']!r}; expected one of {sorted(BACKENDS)}")
     return c
+
+def claude_version() -> str:
+    try:
+        r=subprocess.run([CLAUDE_BIN,"--version"],capture_output=True,text=True,timeout=30)
+        return r.stdout.strip() or "unavailable"
+    except Exception as e: return f"unavailable: {e}"
+
+def harness_of(cfg:dict) -> dict:
+    """Identity of the system under test.
+
+    A harnessed run measures model *plus* harness and must never share a bucket with a
+    direct-endpoint run of the same underlying model. Both backends are labelled, because
+    a bucket only works if both sides carry it.
+    """
+    if cfg.get("backend","openai_chat")=="claude_code":
+        cc=cfg.get("claude_code",{})
+        return {"harness":"claude_code","harness_version":cfg.get("claude_cli_version"),
+                "comparability_class":"agentic_harness","underlying_model":cc.get("model")}
+    return {"harness":"none","harness_version":None,
+            "comparability_class":"direct_model","underlying_model":cfg.get("model")}
+
+def build_id(cfg:dict,inv:dict) -> str:
+    """Bucket key. The openai_chat formula is preserved byte-for-byte so existing run
+    identities never drift; claude_code gets its own namespace keyed on everything that
+    changes what the harness does."""
+    if cfg.get("backend","openai_chat")=="claude_code":
+        cc=cfg.get("claude_code",{}); ver=cfg.get("claude_cli_version") or "unknown"
+        material={"harness":"claude_code","cli_version":ver,"model":cc.get("model"),"profile":cfg["profile"],
+                  "allowed_tools":cc.get("allowed_tools"),"permission_mode":cc.get("permission_mode"),
+                  "max_turns":cc.get("max_turns"),"session_mode":cc.get("session_mode"),
+                  "isolation":"bare" if cc.get("use_bare") else ("safe_mode" if cc.get("use_safe_mode") else None)}
+        h=hashlib.sha256(json.dumps(material,sort_keys=True).encode()).hexdigest()
+        return f"claude-code-{ver.split()[0]}+{Path(str(cc.get('model'))).stem}_{h[:12]}"
+    identity_hash=inv["model_file_sha256"]
+    if identity_hash=="REMOTE_OR_UNAVAILABLE":
+        identity_hash=hashlib.sha256(json.dumps({"endpoint":cfg["base_url"],"model":cfg["model"],"profile":cfg["profile"]},sort_keys=True).encode()).hexdigest()
+    return f"{Path(cfg['model']).stem}_{identity_hash[:12]}"
+
+def check_comparability(rows:list[dict]) -> str:
+    """Refuse to aggregate a harnessed run together with a direct-endpoint one.
+
+    Rows written before harness labelling exist and carry no class; treat them as
+    direct_model so historical runs keep scoring.
+    """
+    classes={r.get("comparability_class") or "direct_model" for r in rows}
+    if len(classes)>1:
+        raise RuntimeError(
+            f"refusing to score mixed comparability classes {sorted(classes)}: an agentic-harness "
+            "run measures model+harness and cannot be aggregated with direct-endpoint results")
+    return classes.pop() if classes else "direct_model"
 
 def ps(command: str) -> str:
     try: return subprocess.run(["powershell","-NoProfile","-Command",command],capture_output=True,text=True,timeout=30).stdout.strip()
     except Exception as e: return f"unavailable: {e}"
 
 def inventory_data(cfg:dict) -> dict:
-    try: props=http_json(cfg["base_url"].removesuffix("/v1")+"/props",timeout=10,api_key=os.environ.get(cfg.get("api_key_env","")))
-    except Exception as e: props={"unavailable":str(e),"provider":"generic-openai-compatible"}
+    if cfg.get("backend","openai_chat")=="claude_code":
+        props={"provider":"claude-code-cli","claude_version":cfg.get("claude_cli_version"),"note":"no HTTP endpoint; the CLI owns its own transport"}
+    else:
+        try: props=http_json(cfg["base_url"].removesuffix("/v1")+"/props",timeout=10,api_key=os.environ.get(cfg.get("api_key_env","")))
+        except Exception as e: props={"unavailable":str(e),"provider":"generic-openai-compatible"}
     model_path=Path(cfg["model_path"]) if cfg.get("model_path") else None
     gpus=ps("nvidia-smi --query-gpu=name,memory.total,memory.used,driver_version,utilization.gpu --format=csv,noheader")
     return {
@@ -126,7 +182,8 @@ def make_run(cfg:dict,stage:int,requested:Path|None=None) -> Path:
         run=requested.resolve(); run.mkdir(parents=True,exist_ok=True)
     else:
         stamp=dt.datetime.now().strftime("%Y%m%dT%H%M%S")
-        slug=re.sub(r"[^a-z0-9]+","-",Path(cfg["model"]).stem.lower()).strip("-")
+        identity=cfg["model_build_id"] if cfg.get("backend","openai_chat")=="claude_code" else Path(cfg["model"]).stem
+        slug=re.sub(r"[^a-z0-9]+","-",identity.lower()).strip("-")
         run=(ROOT/"runs"/f"{stamp}_{slug}_{cfg['model_sha256'][:8]}_stage{stage}").resolve(); run.mkdir(parents=True)
     for d in ("raw/requests","raw/responses","raw/trajectories","results","scores","balatro","patches","logs"):
         (run/d).mkdir(parents=True,exist_ok=True)
@@ -408,17 +465,39 @@ def run_trials(args,cfg:dict,run:Path):
 
 def base_row(run,cfg,item,s,lat):
     return {"run_id":run.name,"model_build_id":cfg["model_build_id"],"profile":cfg["profile"],"item_id":item["item_id"],
+            **harness_of(cfg),
             "section":item["section"],"trial":s["trial"],"replicate_id":str(s["trial"]),
             "underlying_id":re.match(r"(C\d+)",item["item_id"]).group(1) if item["section"]=="C" else None,
             "variant":{"a":"narrative","b":"terse","c":"formal"}.get(item["item_id"][-1]) if item["section"]=="C" else None,
             "latency_ms":lat,"time_to_first_token_ms":None,"peak_vram_mb":None,"peak_ram_mb":None,"gpu_seconds":lat/1000}
 
+def engine_of(cfg:dict,inv:dict) -> dict:
+    """Engine identity. Historically hardcoded to llama.cpp, which was already wrong for
+    remote OpenAI-compatible endpoints and would be actively misleading for claude_code."""
+    props=inv["server_props"]
+    if cfg.get("backend","openai_chat")=="claude_code":
+        cc=cfg.get("claude_code",{})
+        return {"name":"claude-code","revision":cfg.get("claude_cli_version"),
+                "command_line":inv["launch_command"],"tool_parser":"claude-code native/MCP",
+                "permission_mode":cc.get("permission_mode"),"allowed_tools":cc.get("allowed_tools")}
+    if props.get("unavailable") is not None:
+        return {"name":"unknown (remote OpenAI-compatible endpoint)","revision":None,
+                "command_line":inv["launch_command"],"tool_parser":"provider-native"}
+    return {"name":"llama.cpp","revision":props.get("build_info"),
+            "command_line":inv["launch_command"],"tool_parser":"llama.cpp native/peg-native"}
+
 def write_run_docs(run:Path,cfg:dict,stage:int,inv:dict):
+    cc=cfg.get("claude_code",{})
+    harness={**harness_of(cfg)}
+    if harness["harness"]=="claude_code":
+        harness.update({k:cc.get(k) for k in ("allowed_tools","permission_mode","max_turns","session_mode","auth_route","wall_clock_timeout_seconds")})
+        harness["isolation"]="bare" if cc.get("use_bare") else ("safe_mode" if cc.get("use_safe_mode") else "cwd_only")
     manifest={"suite_version":"1.0.0","run_id":run.name,"stage":stage,"started_at":now(),"public_dev_provisional":True,
       "model":{"display_name":Path(inv["model_path"]).stem if inv["model_path"] else cfg["model"],"checkpoint":"UNRESOLVED local GGUF metadata","revision":inv["model_file_sha256"],
                "quantization":inv["server_props"].get("model_ftype","UNRESOLVED"),"model_file":inv["model_path"],"model_file_sha256":inv["model_file_sha256"],
                "chat_template_sha256":hashlib.sha256(inv["server_props"].get("chat_template","UNAVAILABLE").encode()).hexdigest()},
-      "engine":{"name":"llama.cpp","revision":inv["server_props"].get("build_info"),"command_line":inv["launch_command"],"tool_parser":"llama.cpp native/peg-native"},
+      "harness":harness,
+      "engine":engine_of(cfg,inv),
       "hardware":{"cpu":inv["cpu"],"ram":inv["ram"],"gpu_snapshot":inv["gpu_snapshot"]},
       "residency":{"context_length":inv["server_props"].get("default_generation_settings",{}).get("n_ctx"),"observed_only":True},
       "profile":{k:cfg.get(k) for k in ("profile","temperature","top_p","top_k","min_p","repeat_penalty","max_tokens","enable_thinking")},
@@ -439,11 +518,18 @@ def write_run_docs(run:Path,cfg:dict,stage:int,inv:dict):
 
 def score_run(run:Path):
     results=run/"results/results.jsonl"
+    klass=check_comparability(read_jsonl(results) if results.exists() else [])
     subprocess.run([sys.executable,str(SUITE/"tools/score_results.py"),str(results)],check=True,stdout=(run/"scores/score_results.txt").open("w",encoding="utf-8"))
     rows=read_jsonl(results); by={}
     for r in rows: by.setdefault(r["section"],[]).append(r)
     lines=["# Run Report","",f"Run `{run.name}` contains {len(rows)} retained non-Balatro trials.","",
-           "Automated rubric scores require reviewer audit. Public-development conclusions are provisional.","","## Section results","",
+           "Automated rubric scores require reviewer audit. Public-development conclusions are provisional.",""]
+    if klass=="agentic_harness":
+        lines += ["> **Agentic harness run.** These results measure the model *plus* the Claude Code",
+                  "> harness — its system prompt, tool definitions, context compaction and subagent",
+                  "> machinery — which change with every CLI release. Compare only against other",
+                  "> agentic-harness runs, never against direct-endpoint results for the same model.",""]
+    lines += ["## Section results","",
            "| Section | Passes | Trials | Pass rate | Harness failures |","|---|---:|---:|---:|---:|"]
     for sec,rs in sorted(by.items()):
         x=sum(r["passed"] for r in rs); hf=sum(r.get("harness_failure",False) for r in rs)
@@ -451,12 +537,25 @@ def score_run(run:Path):
     (run/"RUN_REPORT.md").write_text("\n".join(lines)+"\n",encoding="utf-8")
     cats=[r for r in rows if r.get("catastrophic")]
     manifest=json.loads((run/"manifest.json").read_text(encoding="utf-8"))
+    h=manifest.get("harness",{})
+    if klass=="agentic_harness":
+        built=(f"""Exact tested build: **{h.get("harness")} {h.get("harness_version")}** driving
+`{h.get("underlying_model")}`, permission mode `{h.get("permission_mode")}`, isolation
+`{h.get("isolation")}`, session mode `{h.get("session_mode")}`.
+
+This is an agentic-harness measurement: the harness contributes its own system prompt,
+tool definitions, context compaction and subagent machinery, and changes with every CLI
+release. It is not a measurement of raw model capability and must not be compared against
+direct-endpoint results.""")
+    else:
+        built=(f"""Exact tested build: {manifest["model"]["display_name"]}, model SHA-256
+`{manifest["model"]["model_file_sha256"]}`, served by {manifest["engine"]["name"]}
+at `{manifest["endpoint"]}`.""")
     summary=f"""# Executive Summary
 
-Exact tested build: {manifest["model"]["display_name"]}, model SHA-256
-`{manifest["model"]["model_file_sha256"]}`, served by {manifest["engine"]["name"]}
-at `{manifest["endpoint"]}`.
+{built}
 
+- Comparability class: {klass}
 - Stage completed: Stage 1 non-Balatro smoke test
 - Primary-role gate: provisional pending reviewer audit
 - Subagent-role gate: provisional pending reviewer audit
@@ -472,12 +571,11 @@ and per-trial raw records. Public-development results are explicitly provisional
 def cmd_inventory(args):
     cfg=get_cfg(args); inv=inventory_data(cfg); dump(ROOT/"environment_inventory.json",inv); print(json.dumps(inv,indent=2))
 def cmd_run(args):
-    cfg=get_cfg(args); inv=inventory_data(cfg)
+    cfg=get_cfg(args)
+    if cfg.get("backend","openai_chat")=="claude_code": cfg["claude_cli_version"]=claude_version()
+    inv=inventory_data(cfg)
     cfg["model_sha256"]=inv["model_file_sha256"]
-    identity_hash=inv["model_file_sha256"]
-    if identity_hash=="REMOTE_OR_UNAVAILABLE":
-        identity_hash=hashlib.sha256(json.dumps({"endpoint":cfg["base_url"],"model":cfg["model"],"profile":cfg["profile"]},sort_keys=True).encode()).hexdigest()
-    cfg["model_build_id"]=f"{Path(cfg['model']).stem}_{identity_hash[:12]}"
+    cfg["model_build_id"]=build_id(cfg,inv)
     run=make_run(cfg,args.stage,args.run_dir)
     write_run_docs(run,cfg,args.stage,inv); log(run," ".join(sys.argv)); run_trials(args,cfg,run); score_run(run); print(run)
 def cmd_warmup(args):
@@ -494,6 +592,7 @@ def parser():
         q.add_argument("--repeat-penalty",type=float); q.add_argument("--max-tokens",type=int); q.add_argument("--timeout-seconds",type=int); q.add_argument("--schedule-seed",type=int)
         q.add_argument("--enable-thinking",action=argparse.BooleanOptionalAction,default=None)
         q.add_argument("--api-key-env"); q.add_argument("--sections")
+        q.add_argument("--backend",choices=sorted(BACKENDS))
         q.add_argument("--trials-override",type=int)
         q.add_argument("--stage",type=int,choices=(1,2),default=1); q.add_argument("--run-dir",type=Path)
         if name=="warmup": q.add_argument("--count",type=int,default=2)

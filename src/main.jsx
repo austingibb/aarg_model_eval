@@ -88,7 +88,7 @@ function RunArchive({ runs, onOpen }) {
     <div className="archivehead"><div><span className="eyebrow">EVIDENCE ARCHIVE</span><h1>Runs</h1><p>Open any saved evaluation to inspect its dashboard, trials, responses, and Balatro results.</p></div><div className="archivecount"><strong>{filtered.length}</strong><span>{query?"matching":"saved"} runs</span></div></div>
     <div className="archivebar"><label><span>⌕</span><input aria-label="Search runs" placeholder="Search model, run ID, profile, status, or endpoint…" value={query} onChange={e=>changeQuery(e.target.value)}/>{query&&<button onClick={()=>changeQuery("")}>×</button>}</label><span>PAGE {current} OF {pages}</span></div>
     <div className="runlist archiveList">{visible.length ? visible.map(r=><button className="runrow" onClick={()=>onOpen(r.id)} key={r.id}>
-      <Status status={r.status}/><div className="runname"><b>{r.config.model||r.id}</b><span>{r.id}</span></div>
+      <Status status={r.status}/><div className="runname"><b>{r.config.model||r.id}</b><span>{r.id}{r.harness==="claude_code"&&<span className="jbadge small" title="Claude Code agentic harness">CC</span>}</span></div>
       <div><small>PROGRESS</small><b>{r.completed} / {r.total||"?"}</b></div>
       <div><small>STARTED</small><b>{formatDate(r.startedAt)}</b></div>
       <div><small>PROFILE</small><b>{r.config.profile||"legacy"}</b></div><span className="arrow">→</span>
@@ -124,7 +124,7 @@ function Home({ runs, catalog, onStart, onOpen }) {
     </article>)}</div>
     <div className="sectionhead runshead"><div><span className="eyebrow">EVIDENCE ARCHIVE</span><h2>Recent runs</h2></div></div>
     <div className="runlist">{runs.length ? runs.slice(0, 6).map(r => <button className="runrow" onClick={() => onOpen(r.id)} key={r.id}>
-      <Status status={r.status}/><div className="runname"><b>{r.config.model || r.id}</b><span>{r.id}</span></div>
+      <Status status={r.status}/><div className="runname"><b>{r.config.model || r.id}</b><span>{r.id}{r.harness==="claude_code"&&<span className="jbadge small" title="Claude Code agentic harness">CC</span>}</span></div>
       <div><small>PROGRESS</small><b>{r.completed} / {r.total || "?"}</b></div>
       <div><small>PROFILE</small><b>{r.config.profile || "legacy"}</b></div><span className="arrow">→</span>
     </button>) : <div className="empty">No evaluation runs yet. Start with a small smoke test.</div>}</div>
@@ -134,10 +134,12 @@ function Home({ runs, catalog, onStart, onOpen }) {
 function NewRun({ catalog, onCancel, onStarted }) {
   const [step, setStep] = useState(1), [error, setError] = useState("");
   const [cfg, setCfg] = useState({
-    baseUrl: "http://127.0.0.1:8083/v1", model: "local-model", modelPath: "",
+    backend: "openai_chat", baseUrl: "http://127.0.0.1:8083/v1", model: "local-model", modelPath: "",
     apiKeyEnv: "OPENROUTER_API_KEY", profile: "deployment", stage: 1, trialMode:"suite", trials: 1,
     temperature: .6, topP: .95, maxTokens: 16384, timeout: 180, scheduleSeed: 20260723,
     sections: ["A","B","C","D","F","G","I","J"], balatro: true,
+    claudeCode: { model: "claude-opus-5", authRoute: "subscription", permissionMode: "dontAsk",
+      allowedTools: "Read,Edit,Bash", maxTurns: 30, wallClockTimeout: 900 },
     balatroConfig:{seeds:"A7K9M2Q,B4R8T6Y,C2N5P7X,D9H3V6L,E5S8W2K",attemptsPerSeed:2,parallel:1,deck:"RED",stake:"WHITE",strategy:"default",visible:true,fast:true,port:12346,gamePath:"C:\\Program Files (x86)\\Steam\\steamapps\\common\\Balatro"}
   });
   const set = (k, v) => setCfg(x => ({ ...x, [k]: v }));
@@ -152,14 +154,25 @@ function NewRun({ catalog, onCancel, onStarted }) {
     <button className="back" onClick={onCancel}>← Back to overview</button>
     <div className="wizardtitle"><div><span className="eyebrow">NEW EVALUATION</span><h1>Configure the run</h1></div><div className="steps"><b className={step>=1?"on":""}>1</b><i/><b className={step>=2?"on":""}>2</b><i/><b className={step>=3?"on":""}>3</b></div></div>
     {step === 1 && <div className="panel">
-      <PanelTitle n="01" title="Model connection" desc="Connect to an already-running OpenAI-compatible server."/>
-      <div className="providerpresets"><span>CONNECTION PRESET</span><button onClick={()=>{set("baseUrl","http://127.0.0.1:8083/v1");set("apiKeyEnv","LMQS_API_KEY")}}>Local server</button><button onClick={()=>{set("baseUrl","https://openrouter.ai/api/v1");set("apiKeyEnv","OPENROUTER_API_KEY")}}>OpenRouter</button></div>
-      <div className="formgrid">
+      <PanelTitle n="01" title="Model connection" desc={cfg.backend==="claude_code" ? "Shell out to the Claude Code CLI — an agentic harness, not a raw endpoint." : "Connect to an already-running OpenAI-compatible server."}/>
+      <div className="providerpresets"><span>CONNECTION PRESET</span>
+        <button onClick={()=>{set("backend","openai_chat");set("baseUrl","http://127.0.0.1:8083/v1");set("apiKeyEnv","LMQS_API_KEY")}}>Local server</button>
+        <button onClick={()=>{set("backend","openai_chat");set("baseUrl","https://openrouter.ai/api/v1");set("apiKeyEnv","OPENROUTER_API_KEY")}}>OpenRouter</button>
+        <button onClick={()=>set("backend","claude_code")}>Claude Code</button>
+      </div>
+      {cfg.backend==="claude_code" ? <div className="formgrid">
+        <Field label="Model"><input value={cfg.claudeConfig.model} onChange={e=>set("claudeConfig",{...cfg.claudeConfig,model:e.target.value})}/><small>Alias passed to `claude --model`.</small></Field>
+        <Field label="Auth route"><select value={cfg.claudeConfig.authRoute} onChange={e=>set("claudeConfig",{...cfg.claudeConfig,authRoute:e.target.value})}><option value="subscription">Subscription (safe-mode)</option><option value="api_key">API key (bare mode)</option></select><small>ANTHROPIC_API_KEY is scrubbed on subscription.</small></Field>
+        <Field label="Allowed tools"><input value={cfg.claudeConfig.allowedTools} onChange={e=>set("claudeConfig",{...cfg.claudeConfig,allowedTools:e.target.value})}/><small>Comma-separated, passed to --allowedTools.</small></Field>
+        <Field label="Permission mode"><select value={cfg.claudeConfig.permissionMode} onChange={e=>set("claudeConfig",{...cfg.claudeConfig,permissionMode:e.target.value})}><option value="dontAsk">dontAsk</option><option value="acceptEdits">acceptEdits</option><option value="auto">auto</option></select></Field>
+        <Field label="Max turns"><input type="number" value={cfg.claudeConfig.maxTurns} onChange={e=>set("claudeConfig",{...cfg.claudeConfig,maxTurns:+e.target.value})}/><small>Hidden --max-turns flag (per-case).</small></Field>
+        <Field label="Wall-clock timeout (s)"><input type="number" value={cfg.claudeConfig.wallClockTimeout} onChange={e=>set("claudeConfig",{...cfg.claudeConfig,wallClockTimeout:+e.target.value})}/><small>Must exceed the 10-min subagent ceiling.</small></Field>
+      </div> : <div className="formgrid">
         <Field label="API base URL"><input value={cfg.baseUrl} onChange={e=>set("baseUrl",e.target.value)}/></Field>
         <Field label="Model identifier"><input placeholder="e.g. deepseek/deepseek-v4-pro" value={cfg.model} onChange={e=>set("model",e.target.value)}/><small>This exact value is sent as the API model field for A–J.</small></Field>
         <Field label="Local model file (optional)"><input placeholder="Used for immutable SHA-256 inventory" value={cfg.modelPath} onChange={e=>set("modelPath",e.target.value)}/></Field>
         <Field label="API key environment variable"><input value={cfg.apiKeyEnv} onChange={e=>set("apiKeyEnv",e.target.value)}/><small>The secret stays in the backend.</small></Field>
-      </div>
+      </div>}
     </div>}
     {step === 2 && <div className="panel">
       <PanelTitle n="02" title="Choose test groups" desc="Each trial starts independently unless the benchmark defines a multi-turn episode."/>
@@ -186,7 +199,7 @@ function NewRun({ catalog, onCancel, onStarted }) {
         <Field label="Profile name"><input value={cfg.profile} onChange={e=>set("profile",e.target.value)}/></Field>
       </div>
       {cfg.sections.includes("J") && <BalatroFields value={cfg.balatroConfig} onChange={v=>set("balatroConfig",v)}/>}
-      <div className="reviewline"><div><small>MODEL</small><b>{cfg.model}</b></div><div><small>GROUPS</small><b>{cfg.sections.length}</b></div><div><small>TRIALS</small><b>{total}</b></div><div><small>PUBLIC DEV</small><b className="warning">PROVISIONAL</b></div></div>
+      <div className="reviewline"><div><small>MODEL</small><b>{cfg.backend==="claude_code"?cfg.claudeConfig.model:cfg.model}</b></div><div><small>GROUPS</small><b>{cfg.sections.length}</b></div><div><small>TRIALS</small><b>{total}</b></div>{cfg.backend==="claude_code"&&<div><small>HARNESS</small><b className="jbadge small">CC</b></div>}<div><small>PUBLIC DEV</small><b className="warning">PROVISIONAL</b></div></div>
     </div>}
     {error && <div className="error">{error}</div>}
     <div className="wizardactions"><button className="secondary" onClick={()=>step===1?onCancel():setStep(step-1)}>Back</button>{step<3?<button className="primary" disabled={step===2&&!cfg.sections.length} onClick={()=>setStep(step+1)}>Continue →</button>:<button className="primary" onClick={submit}>Start evaluation →</button>}</div>
@@ -218,7 +231,8 @@ function RunView({ run, catalog, onItem, onControl, historical=false, onBack }) 
   const results = run.results || [];
   return <>
     {historical&&<button className="back archiveback" onClick={onBack}>← Back to runs</button>}
-    <div className="runhero"><div><span className="eyebrow">{historical?"SAVED EVALUATION":"LIVE EVALUATION"}</span><h1>{run.config.model || run.id}</h1><p>{run.id}</p></div><div className="controls"><Status status={run.status}/>{!historical&&<><button disabled={["stopping","terminated"].includes(run.status)} onClick={()=>onControl("pause")}>Ⅱ Pause</button><button disabled={["stopping","terminated"].includes(run.status)} onClick={()=>onControl("resume")}>▶ Resume</button><button disabled={["stopping","terminated"].includes(run.status)} className="danger" onClick={()=>onControl("stop")}>{run.status==="stopping"?"Stopping…":"■ Stop"}</button></>}</div></div>
+    <div className="runhero"><div><span className="eyebrow">{historical?"SAVED EVALUATION":"LIVE EVALUATION"}</span><h1>{run.config.model || run.id}</h1><p>{run.id}{run.harness==="claude_code"&&<span className="jbadge small" title="Claude Code agentic harness run">CC</span>}</p></div><div className="controls"><Status status={run.status}/>{!historical&&<><button disabled={["stopping","terminated"].includes(run.status)} onClick={()=>onControl("pause")}>Ⅱ Pause</button><button disabled={["stopping","terminated"].includes(run.status)} onClick={()=>onControl("resume")}>▶ Resume</button><button disabled={["stopping","terminated"].includes(run.status)} className="danger" onClick={()=>onControl("stop")}>{run.status==="stopping"?"Stopping…":"■ Stop"}</button></>}</div></div>
+    {run.harness==="claude_code"&&<div className="keywarning"><b>Agentic harness run.</b> These results measure Claude Code <em>plus</em> the model — its system prompt, tool definitions, context compaction and subagent machinery — and shift with every CLI release. Compare only against other agentic-harness runs, never against direct-endpoint results for the same model.</div>}
     {!historical&&run.status==="stopping"&&<div className="terminationnotice"><i/>Clean stop requested. Force-quitting all evaluator processes after 10 seconds if needed…</div>}
     {run.status==="terminated"&&<div className="terminationnotice confirmed"><i/>TERMINATED — evaluator processes have exited and can no longer prompt the model.</div>}
     <div className="progresspanel"><div className="progresshead"><div><small>{historical?"RECORDED PROGRESS":"OVERALL PROGRESS"}</small><strong>{run.completed}<span> / {run.total || "?"}</span></strong></div><b>{fmt(pct)}%</b></div><div className="bar"><i style={{width:`${pct}%`}}/></div><div className="current">{!historical&&<span className="pulse"/>}<b>{historical?"Final state:":"Next:"}</b> {historical ? run.status.toUpperCase() : (run.current ? `${run.current.item_id} · trial ${run.current.trial}` : "Awaiting work or complete")}</div></div>

@@ -116,6 +116,8 @@ function runState(id) {
   const terminated = fs.existsSync(path.join(dir, "terminated.json"));
   return {
     id, config,
+    harness: config.harness, harnessVersion: config.harnessVersion,
+    comparabilityClass: config.comparabilityClass,
     completed: completeWork, total: totalWork || config.expectedTrials || 0,
     current: schedule[results.length] || (bstate?.active ? { item_id: "J", trial: bstate.currentRun } : null),
     bySection, balatro: bstate, startedAt: config.startedAt,
@@ -177,6 +179,15 @@ function requestTermination(id, rec) {
 }
 async function preflightProvider(config) {
   loadEnv(true);
+  if (config.backend === "claude_code") {
+    return new Promise((resolve, reject) => {
+      const child = spawn("claude", ["--version"], { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+      let out = "";
+      child.stdout.on("data", d => out += d);
+      child.on("error", () => reject(Error("Claude Code CLI not found. Install it and ensure `claude` is on PATH.")));
+      child.on("exit", code => code === 0 ? resolve() : reject(Error(`Claude Code CLI returned exit ${code}: ${out.trim()}`)));
+    });
+  }
   const key = process.env[config.apiKeyEnv || "LMQS_API_KEY"] || "";
   if (/openrouter\.ai/i.test(config.baseUrl) && !key) throw Error(`No API key found in ${config.apiKeyEnv || "LMQS_API_KEY"}. Add it to .env.`);
   const url = `${config.baseUrl.replace(/\/+$/, "")}/models`;
@@ -205,13 +216,19 @@ async function startLmqs(config) {
   fs.writeFileSync(path.join(dir, "ui-config.json"), JSON.stringify(stored, null, 2));
   if (lmqsSections.length) {
     const args = ["scripts/lmqs.py", "run", "--stage", String(config.stage || 1), "--run-dir", dir,
-    "--base-url", config.baseUrl, "--model", config.model, "--profile", config.profile || "deployment",
-    "--temperature", String(config.temperature ?? .6), "--top-p", String(config.topP ?? .95),
-    "--timeout-seconds", String(config.timeout ?? 180), "--schedule-seed", String(config.scheduleSeed ?? 20260723),
-    "--sections", lmqsSections.join(","), "--api-key-env", config.apiKeyEnv || "LMQS_API_KEY"];
+    "--profile", config.profile || "deployment", "--schedule-seed", String(config.scheduleSeed ?? 20260723),
+    "--sections", lmqsSections.join(",")];
+    if (config.backend === "claude_code") {
+      args.push("--backend", "claude_code");
+      if (config.claudeConfig?.model) args.push("--model", config.claudeConfig.model);
+    } else {
+      args.push("--base-url", config.baseUrl, "--model", config.model,
+        "--temperature", String(config.temperature ?? .6), "--top-p", String(config.topP ?? .95),
+        "--timeout-seconds", String(config.timeout ?? 180), "--api-key-env", config.apiKeyEnv || "LMQS_API_KEY");
+      args.push("--model-path", config.modelPath || "");
+      if (config.maxTokens) args.push("--max-tokens", String(config.maxTokens));
+    }
     if (config.trialMode === "custom") args.push("--trials-override", String(config.trials || 1));
-    args.push("--model-path", config.modelPath || "");
-    if (config.maxTokens) args.push("--max-tokens", String(config.maxTokens));
     spawnLogged(id, "python", args, ROOT, path.join(dir, "logs", "runner"));
   } else {
     processes.set(id, { child: null, status: "running", lmqsExited: true });
@@ -286,7 +303,16 @@ const server = http.createServer(async (req, res) => {
     if (req.method === "GET" && url.pathname === "/api/runs") return json(res, 200, listDirs(RUNS).map(id => runState(id)).sort((a,b) => b.id.localeCompare(a.id)));
     if (req.method === "POST" && url.pathname === "/api/runs") {
       const config = await body(req);
-      if (!config.baseUrl || !config.model || !config.sections?.length) return json(res, 400, { error: "Endpoint, model, and at least one group (including J) are required." });
+      config.backend = config.backend || "openai_chat";
+      if (!["openai_chat", "claude_code"].includes(config.backend))
+        return json(res, 400, { error: `Unknown backend: ${config.backend}` });
+      if (config.backend !== "claude_code") {
+        if (!config.baseUrl || !config.model || !config.sections?.length) return json(res, 400, { error: "Endpoint, model, and at least one group (including J) are required." });
+      } else {
+        if (!config.sections?.length) return json(res, 400, { error: "At least one group (including J) is required." });
+        config.harness = "claude_code";
+        config.comparabilityClass = "agentic_harness";
+      }
       config.sections = config.sections.filter(x => !DISABLED_SECTIONS.has(x));
       if (!config.sections.length) return json(res, 400, { error: "All selected groups are currently disabled." });
       config.balatro = config.sections.includes("J");

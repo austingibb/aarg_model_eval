@@ -185,7 +185,7 @@ def make_run(cfg:dict,stage:int,requested:Path|None=None) -> Path:
         identity=cfg["model_build_id"] if cfg.get("backend","openai_chat")=="claude_code" else Path(cfg["model"]).stem
         slug=re.sub(r"[^a-z0-9]+","-",identity.lower()).strip("-")
         run=(ROOT/"runs"/f"{stamp}_{slug}_{cfg['model_sha256'][:8]}_stage{stage}").resolve(); run.mkdir(parents=True)
-    for d in ("raw/requests","raw/responses","raw/trajectories","results","scores","balatro","patches","logs"):
+    for d in ("raw/requests","raw/responses","raw/trajectories","raw/agent","results","scores","balatro","patches","logs"):
         (run/d).mkdir(parents=True,exist_ok=True)
     return run
 
@@ -211,6 +211,15 @@ def request(cfg:dict,messages:list[dict],seed:int,tools=None) -> tuple[dict,dict
     if tools: payload.update({"tools":tools,"tool_choice":"auto","parallel_tool_calls":False})
     started=time.perf_counter(); response=http_json(cfg["base_url"].rstrip("/")+"/chat/completions",payload,cfg["timeout_seconds"],os.environ.get(cfg.get("api_key_env","")))
     return payload,response,(time.perf_counter()-started)*1000
+
+def dispatch(cfg:dict,messages:list[dict],seed:int,tools=None,ctx:dict|None=None) -> tuple[dict,dict,float]:
+    """Route to the configured backend. Returns (payload, response, latency_ms).
+    request() stays untouched; claude_agent.request() returns the same three-tuple
+    with `response` synthesized into OpenAI shape so graders run unchanged."""
+    if cfg.get("backend","openai_chat")=="claude_code":
+        import claude_agent
+        return claude_agent.request(cfg,messages,seed,tools,ctx)
+    return request(cfg,messages,seed,tools)
 
 def text_of(resp:dict) -> str:
     try: return (resp["choices"][0]["message"].get("content") or "").strip()
@@ -414,15 +423,16 @@ def run_trials(args,cfg:dict,run:Path):
             if action!="pause": break
             print("Paused between trials.",flush=True); time.sleep(1)
         item=items[s["item_id"]]; messages=list(item.get("messages",[]))
+        stem=f"{s['order']:04d}_{item['item_id']}_t{s['trial']}"
+        ctx={"run":run,"stem":stem}
         if item["type"]=="multi_turn":
             messages=[]; response=None; payloads=[]
             try:
                 for turn in item["turns"]:
                     messages.append(turn)
-                    payload,response,lat=request(cfg,messages,s["request_seed"])
+                    payload,response,lat=dispatch(cfg,messages,s["request_seed"],ctx=ctx)
                     payloads.append(payload); messages.append({"role":"assistant","content":text_of(response)})
             except Exception as e:
-                stem=f"{s['order']:04d}_{item['item_id']}_t{s['trial']}"
                 err={"error_type":type(e).__name__,"message":str(e),"timestamp":now(),"completed_turns":len(payloads)}
                 dump(run/f"raw/responses/{stem}.json",err)
                 row=base_row(run,cfg,item,s,0)
@@ -434,15 +444,17 @@ def run_trials(args,cfg:dict,run:Path):
             if item["type"]=="tool_trajectory": messages=[{"role":"user","content":item["initial_message"]}]
             tools=TOOLS if item["type"]=="tool_selection" else None
             response=None
-            try: payload,response,lat=request(cfg,messages,s["request_seed"],tools)
+            try: payload,response,lat=dispatch(cfg,messages,s["request_seed"],tools,ctx)
             except Exception as e:
                 err={"error_type":type(e).__name__,"message":str(e),"timestamp":now()}
-                dump(run/f"raw/responses/{s['order']:04d}_{item['item_id']}_t{s['trial']}.json",err)
+                dump(run/f"raw/responses/{stem}.json",err)
                 row=base_row(run,cfg,item,s,0); row.update({"passed":False,"score":0.0,"primary_failure":"TIMEOUT" if "timed out" in str(e).lower() else "INVALID_OUTPUT","tags":[],"catastrophic":False,"harness_failure":True,"notes":str(e)})
                 append_jsonl(result_path,row); continue
-        stem=f"{s['order']:04d}_{item['item_id']}_t{s['trial']}"
         dump(run/f"raw/requests/{stem}.json",payload); dump(run/f"raw/responses/{stem}.json",response)
-        text=text_of(response); calls=calls_of(response); grade=auto_grade(item,keys[item["item_id"]],text,calls)
+        text=text_of(response); calls=calls_of(response)
+        if cfg.get("backend","openai_chat")=="claude_code" and item["section"]=="G":
+            import claude_agent; calls=claude_agent.strip_mcp_prefix(calls)
+        grade=auto_grade(item,keys[item["item_id"]],text,calls)
         finish_reason=(response.get("choices") or [{}])[0].get("finish_reason")
         if not text and not calls:
             grade.update({"passed":False,"score":0.0,"primary_failure":"INVALID_OUTPUT",
@@ -458,6 +470,8 @@ def run_trials(args,cfg:dict,run:Path):
                     "notes":"Harness-invalid: package promises a deterministic multi-action trajectory, but supplies no executable tool transition definitions." if trajectory_invalid else ""})
         if trajectory_invalid:
             row.update({"passed":False,"score":0.0,"primary_failure":"INVALID_OUTPUT"})
+        if cfg.get("backend","openai_chat")=="claude_code":
+            _apply_claude_meta(row,response,trajectory_invalid)
         errs=validate_result(row)
         if errs: raise RuntimeError(f"result schema failure {stem}: {errs}")
         append_jsonl(result_path,row)
@@ -470,6 +484,22 @@ def base_row(run,cfg,item,s,lat):
             "underlying_id":re.match(r"(C\d+)",item["item_id"]).group(1) if item["section"]=="C" else None,
             "variant":{"a":"narrative","b":"terse","c":"formal"}.get(item["item_id"][-1]) if item["section"]=="C" else None,
             "latency_ms":lat,"time_to_first_token_ms":None,"peak_vram_mb":None,"peak_ram_mb":None,"gpu_seconds":lat/1000}
+
+def _apply_claude_meta(row:dict,response:dict,trajectory_invalid:bool):
+    """Merge adapter metadata into the row and map outcome onto the closed
+    primary_failure enum (which is never extended). Harness failures (timeout,
+    rate_limited, crash) override the grader; tool_denied is a model failure."""
+    cm=response.get("_claude") or {}
+    row.update(cm)
+    outcome=cm.get("outcome")
+    if outcome in ("timeout","rate_limited","crash") and not trajectory_invalid:
+        row["harness_failure"]=True
+        row["primary_failure"]="TIMEOUT" if outcome in ("timeout","rate_limited") else "INVALID_OUTPUT"
+        row["passed"]=False; row["score"]=0.0
+    elif outcome=="tool_denied" and not trajectory_invalid:
+        row["primary_failure"]="TOOL_FAILURE_UNRECOVERED"
+    if cm.get("trajectory_path"):
+        row["trajectory_path"]=cm["trajectory_path"]
 
 def engine_of(cfg:dict,inv:dict) -> dict:
     """Engine identity. Historically hardcoded to llama.cpp, which was already wrong for

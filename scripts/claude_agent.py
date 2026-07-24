@@ -182,9 +182,10 @@ def _common_flags(cc: dict, section: str | None = None) -> list[str]:
     if cc.get("model"):
         argv += ["--model", cc["model"]]
     allowed = list(cc.get("allowed_tools") or [])
-    needs_mcp = section == "G"
+    needs_mcp = section in ("G", "J")
     if needs_mcp:
-        allowed.append("mcp__lmqs__*")
+        prefix = "mcp__lmqs__*" if section == "G" else "mcp__balatro__*"
+        allowed.append(prefix)
     if allowed:
         argv += ["--allowedTools", ",".join(allowed)]
     if cc.get("max_turns") is not None:
@@ -232,22 +233,30 @@ def _build_argv_persistent(cc: dict, session_id: str, section: str | None = None
 
 def _maybe_add_mcp(argv: list[str], cc: dict, section: str | None,
                    run: Path | None) -> None:
-    """Section G: write an MCP config and add --mcp-config + --strict-mcp-config.
-    The MCP server exposes the four synthetic tools from lmqs.py:18-23."""
-    if section != "G" or run is None:
+    """Sections G and J: write an MCP config and add --mcp-config +
+    --strict-mcp-config. G exposes the four synthetic tools from lmqs.py:18-23;
+    J bridges to BalatroBot's JSON-RPC HTTP API."""
+    if section not in ("G", "J") or run is None:
         return
-    mcp_cfg = _write_mcp_config(run)
+    mcp_cfg = _write_mcp_config(run, section)
     argv.insert(0, "--mcp-config")
     argv.insert(1, str(mcp_cfg))
 
 
-def _write_mcp_config(run: Path) -> Path:
+def _write_mcp_config(run: Path, section: str = "G") -> Path:
     """Write the MCP server config to the run directory."""
-    server_path = Path(__file__).parent / "claude_mcp_lmqs.py"
-    cfg_path = run / "raw" / "mcp_config.json"
+    if section == "J":
+        server_path = Path(__file__).parent / "claude_mcp_balatro.py"
+        cfg_name = "mcp_balatro.json"
+        server_key = "balatro"
+    else:
+        server_path = Path(__file__).parent / "claude_mcp_lmqs.py"
+        cfg_name = "mcp_config.json"
+        server_key = "lmqs"
+    cfg_path = run / "raw" / cfg_name
     cfg_path.parent.mkdir(parents=True, exist_ok=True)
     call_log = run / "raw" / "mcp_calls.jsonl"
-    cfg = {"mcpServers": {"lmqs": {
+    cfg = {"mcpServers": {server_key: {
         "command": sys.executable,
         "args": [str(server_path)],
         "env": {"LMQS_MCP_CALL_LOG": str(call_log)}}}}

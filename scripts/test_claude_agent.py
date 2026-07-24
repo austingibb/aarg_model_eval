@@ -170,9 +170,25 @@ class ArgvTests(unittest.TestCase):
             self.assertTrue(Path(mcp_path).exists())
             mcp_cfg = json.loads(Path(mcp_path).read_text())
             self.assertIn("lmqs", mcp_cfg["mcpServers"])
-            # mcp__lmqs__* added to allowed tools
             allowed_idx = argv.index("--allowedTools")
             self.assertIn("mcp__lmqs__*", argv[allowed_idx + 1])
+
+    def test_section_j_adds_balatro_mcp(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            run = Path(td)
+            (run / "raw").mkdir(parents=True)
+            argv = claude_agent._build_argv(CFG, CFG["claude_code"], "hi", "sid",
+                                           section="J", run=run)
+            self.assertNotIn("--safe-mode", argv)
+            self.assertIn("--strict-mcp-config", argv)
+            self.assertIn("--mcp-config", argv)
+            mcp_idx = argv.index("--mcp-config")
+            mcp_path = argv[mcp_idx + 1]
+            mcp_cfg = json.loads(Path(mcp_path).read_text())
+            self.assertIn("balatro", mcp_cfg["mcpServers"])
+            allowed_idx = argv.index("--allowedTools")
+            self.assertIn("mcp__balatro__*", argv[allowed_idx + 1])
 
     def test_non_g_section_keeps_safe_mode_no_mcp(self):
         argv = claude_agent._build_argv(CFG, CFG["claude_code"], "hi", "sid", section="A")

@@ -241,6 +241,24 @@ function startBalatro(id, config, runDir) {
   const b = config.balatroConfig || {};
   const seeds = String(b.seeds || "A7K9M2Q,B4R8T6Y,C2N5P7X,D9H3V6L,E5S8W2K").split(",").map(x => x.trim()).filter(Boolean);
   const repeated = seeds.flatMap(seed => Array.from({ length: Math.max(1, Number(b.attemptsPerSeed || 2)) }, () => seed));
+  if (config.backend === "claude_code") {
+    const rec = processes.get(id);
+    if (rec) rec.balatro = null;
+    // One persistent Claude Code session per seed: the loop lives inside
+    // the harness; its context compaction stands in for MEMORY.md.
+    const script = path.join(ROOT, "scripts", "claude_balatro.py");
+    for (const seed of repeated) {
+      const args = [script, "--seed", seed, "--deck", b.deck || "RED",
+        "--stake", b.stake || "WHITE", "--run-dir", runDir,
+        "--host", b.host || "127.0.0.1", "--port", String(b.port || 12346)];
+      const child = spawn("python", args, { cwd: ROOT, env: process.env,
+        stdio: ["ignore", fs.openSync(path.join(runDir, "logs", `balatro_${seed}.stdout.log`), "a"),
+                fs.openSync(path.join(runDir, "logs", `balatro_${seed}.stderr.log`), "a")],
+        windowsHide: !b.visible });
+      child.on("exit", code => { broadcast({ type: "balatro", id, code }); });
+    }
+    return;
+  }
   const configPath = path.join(runDir, "balatro", "ui-balatro.yaml");
   fs.mkdirSync(path.dirname(configPath), { recursive: true });
   const yaml = [

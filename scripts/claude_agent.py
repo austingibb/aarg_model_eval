@@ -20,7 +20,7 @@ direct Messages API calls.
 """
 from __future__ import annotations
 
-import hashlib, json, os, queue, signal, subprocess, threading, time, uuid
+import hashlib, json, os, queue, signal, subprocess, sys, threading, time, uuid
 from pathlib import Path
 from typing import Any
 
@@ -170,24 +170,34 @@ def _scrub_env(cfg: dict, cc: dict) -> dict:
     return env
 
 
-def _common_flags(cc: dict) -> list[str]:
+def _common_flags(cc: dict, section: str | None = None) -> list[str]:
     """Flags shared by one-shot and persistent modes. Isolation is cheapest first:
     clean cwd -> setting-sources "" -> strict-mcp -> safe_mode (subscription) or
-    bare (api_key). bare/safe-mode are mutually exclusive."""
+    bare (api_key). bare/safe-mode are mutually exclusive.
+
+    Section G and J depend on MCP; --safe-mode disables MCP servers, so those
+    paths skip safe-mode and use --strict-mcp-config + --setting-sources "" +
+    a clean cwd instead."""
     argv = ["--permission-mode", cc.get("permission_mode", "dontAsk")]
     if cc.get("model"):
         argv += ["--model", cc["model"]]
-    if cc.get("allowed_tools"):
-        argv += ["--allowedTools", ",".join(cc["allowed_tools"])]
+    allowed = list(cc.get("allowed_tools") or [])
+    needs_mcp = section == "G"
+    if needs_mcp:
+        allowed.append("mcp__lmqs__*")
+    if allowed:
+        argv += ["--allowedTools", ",".join(allowed)]
     if cc.get("max_turns") is not None:
         argv += ["--max-turns", str(cc["max_turns"])]
     if cc.get("max_budget_usd") is not None:
         argv += ["--max-budget-usd", str(cc["max_budget_usd"])]
     if cc.get("use_bare"):
         argv += ["--bare"]
-    elif cc.get("use_safe_mode"):
+    elif cc.get("use_safe_mode") and not needs_mcp:
         argv += ["--safe-mode"]
     argv += ["--setting-sources", ""]
+    if needs_mcp:
+        argv += ["--strict-mcp-config"]
     if cc.get("forward_subagent_text"):
         argv += ["--forward-subagent-text"]
     if cc.get("append_system_prompt"):
@@ -197,20 +207,52 @@ def _common_flags(cc: dict) -> list[str]:
     return argv
 
 
-def _build_argv(cfg: dict, cc: dict, prompt: str, session_id: str) -> list[str]:
+def _build_argv(cfg: dict, cc: dict, prompt: str, session_id: str,
+                section: str | None = None, run: Path | None = None) -> list[str]:
     """One-shot: `-p <prompt>` with text output replaced by stream-json. stdin
     from null — one-shot `-p` stalls 3s on stdin otherwise."""
     from lmqs import CLAUDE_BIN
-    return [CLAUDE_BIN, "-p", prompt, "--output-format", "stream-json", "--verbose",
-            "--session-id", session_id, *_common_flags(cc)]
+    argv = [CLAUDE_BIN, "-p", prompt, "--output-format", "stream-json", "--verbose",
+            "--session-id", session_id, *_common_flags(cc, section)]
+    _maybe_add_mcp(argv, cc, section, run)
+    return argv
 
 
-def _build_argv_persistent(cc: dict, session_id: str) -> list[str]:
+def _build_argv_persistent(cc: dict, session_id: str, section: str | None = None,
+                          run: Path | None = None) -> list[str]:
     """Persistent: one long-lived process fed newline-delimited stream-json user
     messages on stdin. `--input-format stream-json` only works with --print."""
     from lmqs import CLAUDE_BIN
-    return [CLAUDE_BIN, "-p", "--input-format", "stream-json", "--output-format",
-            "stream-json", "--verbose", "--session-id", session_id, *_common_flags(cc)]
+    argv = [CLAUDE_BIN, "-p", "--input-format", "stream-json", "--output-format",
+            "stream-json", "--verbose", "--session-id", session_id,
+            *_common_flags(cc, section)]
+    _maybe_add_mcp(argv, cc, section, run)
+    return argv
+
+
+def _maybe_add_mcp(argv: list[str], cc: dict, section: str | None,
+                   run: Path | None) -> None:
+    """Section G: write an MCP config and add --mcp-config + --strict-mcp-config.
+    The MCP server exposes the four synthetic tools from lmqs.py:18-23."""
+    if section != "G" or run is None:
+        return
+    mcp_cfg = _write_mcp_config(run)
+    argv.insert(0, "--mcp-config")
+    argv.insert(1, str(mcp_cfg))
+
+
+def _write_mcp_config(run: Path) -> Path:
+    """Write the MCP server config to the run directory."""
+    server_path = Path(__file__).parent / "claude_mcp_lmqs.py"
+    cfg_path = run / "raw" / "mcp_config.json"
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    call_log = run / "raw" / "mcp_calls.jsonl"
+    cfg = {"mcpServers": {"lmqs": {
+        "command": sys.executable,
+        "args": [str(server_path)],
+        "env": {"LMQS_MCP_CALL_LOG": str(call_log)}}}}
+    cfg_path.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+    return cfg_path
 
 
 def _kill_tree(proc: subprocess.Popen) -> None:
@@ -381,7 +423,7 @@ def _request_oneshot(cfg: dict, cc: dict, messages: list[dict], seed: int,
     session_id = str(uuid.uuid4())
     cwd = _make_cwd(run, stem)
     prompt = _join_messages(messages)
-    argv = _build_argv(cfg, cc, prompt, session_id)
+    argv = _build_argv(cfg, cc, prompt, session_id, ctx.get("section"), run)
     env = _scrub_env(cfg, cc)
     timeout_s = float(cc.get("wall_clock_timeout_seconds", 900))
     # Wall-clock timeout must exceed the 10-minute background-subagent ceiling.
@@ -561,7 +603,7 @@ def _request_persistent(cfg: dict, cc: dict, turns: list[str], seed: int,
     stem = ctx["stem"]
     session_id = str(uuid.uuid4())
     cwd = _make_cwd(run, stem)
-    argv = _build_argv_persistent(cc, session_id)
+    argv = _build_argv_persistent(cc, session_id, ctx.get("section"), run)
     env = _scrub_env(cfg, cc)
     timeout_s = float(cc.get("wall_clock_timeout_seconds", 900))
     started = time.perf_counter()

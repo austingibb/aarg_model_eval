@@ -424,7 +424,7 @@ def run_trials(args,cfg:dict,run:Path):
             print("Paused between trials.",flush=True); time.sleep(1)
         item=items[s["item_id"]]; messages=list(item.get("messages",[]))
         stem=f"{s['order']:04d}_{item['item_id']}_t{s['trial']}"
-        ctx={"run":run,"stem":stem}
+        ctx={"run":run,"stem":stem,"section":item["section"]}
         if item["type"]=="multi_turn":
             if cfg.get("backend","openai_chat")=="claude_code":
                 # Persistent session: Claude Code retains its own context across

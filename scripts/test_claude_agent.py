@@ -155,6 +155,31 @@ class ArgvTests(unittest.TestCase):
         self.assertIn("--bare", argv)
         self.assertNotIn("--safe-mode", argv)
 
+    def test_section_g_disables_safe_mode_adds_mcp(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            run = Path(td)
+            (run / "raw").mkdir(parents=True)
+            argv = claude_agent._build_argv(CFG, CFG["claude_code"], "hi", "sid",
+                                           section="G", run=run)
+            self.assertNotIn("--safe-mode", argv)
+            self.assertIn("--strict-mcp-config", argv)
+            self.assertIn("--mcp-config", argv)
+            mcp_idx = argv.index("--mcp-config")
+            mcp_path = argv[mcp_idx + 1]
+            self.assertTrue(Path(mcp_path).exists())
+            mcp_cfg = json.loads(Path(mcp_path).read_text())
+            self.assertIn("lmqs", mcp_cfg["mcpServers"])
+            # mcp__lmqs__* added to allowed tools
+            allowed_idx = argv.index("--allowedTools")
+            self.assertIn("mcp__lmqs__*", argv[allowed_idx + 1])
+
+    def test_non_g_section_keeps_safe_mode_no_mcp(self):
+        argv = claude_agent._build_argv(CFG, CFG["claude_code"], "hi", "sid", section="A")
+        self.assertIn("--safe-mode", argv)
+        self.assertNotIn("--strict-mcp-config", argv)
+        self.assertNotIn("--mcp-config", argv)
+
 
 class McpPrefixTests(unittest.TestCase):
     def test_strip_mcp_prefix_yields_arguments_as_json_string(self):
@@ -313,9 +338,9 @@ class PersistentDriverTests(unittest.TestCase):
         (self.run / "raw" / "trajectories").mkdir(parents=True)
         self._old_argv = claude_agent._build_argv
         self._old_argv_p = claude_agent._build_argv_persistent
-        def fake_oneshot(cfg, cc, prompt, sid):
+        def fake_oneshot(cfg, cc, prompt, sid, section=None, run=None):
             return [sys.executable, FAKE_CLAUDE, "-p", prompt, "--output-format", "stream-json"]
-        def fake_persistent(cc, sid):
+        def fake_persistent(cc, sid, section=None, run=None):
             return [sys.executable, FAKE_CLAUDE, "-p", "--input-format", "stream-json",
                     "--output-format", "stream-json"]
         claude_agent._build_argv = fake_oneshot
@@ -392,7 +417,7 @@ class OneShotFakeTests(unittest.TestCase):
         (self.run / "raw" / "agent").mkdir(parents=True)
         (self.run / "raw" / "trajectories").mkdir(parents=True)
         self._old_argv = claude_agent._build_argv
-        def fake_oneshot(cfg, cc, prompt, sid):
+        def fake_oneshot(cfg, cc, prompt, sid, section=None, run=None):
             return [sys.executable, FAKE_CLAUDE, "-p", prompt, "--output-format", "stream-json"]
         claude_agent._build_argv = fake_oneshot
 
